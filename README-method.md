@@ -572,3 +572,7 @@ video RAM of 3 wait states for reads and 0 for writes
 
 This says nothing about the GLUE of the Mac II, IIx and IIcx: that needs
 its own run.
+
+## LC475Check and the first LC 475 fit (2026-10-31)
+
+`lc475check.c` is a second program on the image, for the LC 475 family: old DAFB addresses, MEMCjr and PrimeTime registers, RAM banks, and VIA 2 flags (makes the idle 53C96 raise an illegal command interrupt). Needs 32-bit addressing, VM off. Run on Snow only so far. `results/snow-lc475-fit1.txt` is Snow's LC 475 after the first fit to `hw-quadra610.txt`.
