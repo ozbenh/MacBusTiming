@@ -15,6 +15,7 @@ BusTiming.bin: BusTiming.code.bin
 		"$(RINCLUDES)/Retro68APPL.r" \
 		-t "APPL" -c "????" \
 		-o BusTiming.bin --cc "._BusTiming.ad" --cc BusTiming.dsk
+	python3 macbin2.py BusTiming.bin
 
 # 1.44 MB HFS floppy image, for Macs whose drive can't read 800K disks any more
 BusTiming-1.4MB.img: BusTiming.bin LC475Check.bin
@@ -25,13 +26,19 @@ BusTiming-1.4MB.img: BusTiming.bin LC475Check.bin
 	hcopy -m LC475Check.bin :
 	humount >/dev/null
 
-BusTiming.code.bin: bustiming.o bt_call.o
+BusTiming.code.bin: bustiming.o bt_call.o se_sections.o st_call.o
 	$(RETRO68)/bin/m68k-apple-macos-g++ $^ -o $@ $(LDFLAGS)
 
 bustiming.o: bustiming.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 bt_call.o: bt_call.s
+	$(CC) -c $< -o $@
+
+se_sections.o: se_sections.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+st_call.o: st_call.s
 	$(CC) -c $< -o $@
 
 LC475Check.bin: LC475Check.code.bin

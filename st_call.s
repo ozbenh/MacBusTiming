@@ -1,0 +1,118 @@
+| Calls generated timing code and reads device registers, surviving a bus
+| error. 68000 only: the vectors are at 0, and the machine must be in
+| supervisor mode with interrupts masked.
+|
+| void st_call(struct st_args *args)
+|
+| The generated code expects:
+|   a0 = address accessed, a1 = second address (the target of jsr)
+|   a2 = VIA1 T2 counter low, a3 = VIA1 T2 counter high
+|   d1 = value written, d6 = loop count - 1, d7 = $FF (loaded into T2)
+| and returns T2 high, low, high in d2, d3, d4.
+| args->fault is set if a bus error ended it.
+
+	.text
+	.globl	st_call
+st_call:
+	move.l	4(%sp),%a1
+	movem.l	%d2-%d7/%a2-%a6,-(%sp)
+	move.l	%a1,-(%sp)
+	move.l	8.w,-(%sp)
+	lea	saved_sp(%pc),%a4
+	move.l	%sp,(%a4)
+	lea	call_fault(%pc),%a4
+	move.l	%a4,8.w
+	move.l	(%a1),%a4
+	move.l	4(%a1),%a0
+	move.l	8(%a1),%a2
+	move.l	12(%a1),%a3
+	moveq	#0,%d6
+	move.w	16(%a1),%d6
+	move.l	24(%a1),%d1
+	moveq	#-1,%d7
+	moveq	#0,%d0
+	moveq	#0,%d2
+	moveq	#0,%d3
+	moveq	#0,%d4
+	moveq	#0,%d5
+	move.l	28(%a1),%a1
+	jsr	(%a4)
+	move.l	(%sp)+,8.w
+	move.l	(%sp)+,%a1
+	move.b	%d2,19(%a1)
+	move.b	%d3,20(%a1)
+	move.b	%d4,21(%a1)
+	movem.l	(%sp)+,%d2-%d7/%a2-%a6
+	rts
+call_fault:
+	move.l	saved_sp(%pc),%sp
+	move.l	(%sp)+,8.w
+	move.l	(%sp)+,%a1
+	move.b	#1,22(%a1)
+	movem.l	(%sp)+,%d2-%d7/%a2-%a6
+	rts
+
+| int st_peek(volatile uint8_t *addr)
+| The byte at addr, or -1 on a bus error
+
+	.globl	st_peek
+st_peek:
+	move.l	4(%sp),%a0
+	move.l	8.w,-(%sp)
+	lea	saved_sp(%pc),%a1
+	move.l	%sp,(%a1)
+	lea	peek_fault(%pc),%a1
+	move.l	%a1,8.w
+	moveq	#0,%d0
+	move.b	(%a0),%d0
+	move.l	(%sp)+,8.w
+	rts
+peek_fault:
+	move.l	saved_sp(%pc),%sp
+	move.l	(%sp)+,8.w
+	moveq	#-1,%d0
+	rts
+
+	.align	2
+saved_sp:
+	.long	0
+
+| void st_spin(uint32_t loops): a fixed register-only loop of 10 x loops
+| clocks at full speed, fetched from RAM
+
+	.globl	st_spin
+st_spin:
+	move.l	4(%sp),%d0
+	subq.l	#1,%d0
+1:	subq.l	#1,%d0
+	bne.s	1b
+	rts
+
+| uint32_t st_fnv(const uint8_t *p, uint32_t n): 32-bit FNV-1a, with the
+| multiplication by $01000193 done as x * $193 + (x << 24)
+
+	.globl	st_fnv
+st_fnv:
+	move.l	4(%sp),%a0
+	move.l	8(%sp),%d1
+	movem.l	%d2-%d4,-(%sp)
+	move.l	#0x811C9DC5,%d0
+	move.w	#0x193,%d4
+2:	move.b	(%a0)+,%d2
+	eor.b	%d2,%d0
+	move.l	%d0,%d2
+	move.l	%d0,%d3
+	swap	%d2
+	mulu	%d4,%d2
+	swap	%d2
+	clr.w	%d2
+	mulu	%d4,%d0
+	add.l	%d2,%d0
+	lsl.w	#8,%d3
+	swap	%d3
+	clr.w	%d3
+	add.l	%d3,%d0
+	subq.l	#1,%d1
+	bne.s	2b
+	movem.l	(%sp)+,%d2-%d4
+	rts

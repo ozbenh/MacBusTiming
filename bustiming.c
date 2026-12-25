@@ -24,7 +24,11 @@
 #include <Traps.h>
 #include <Quickdraw.h>
 
-#define VERSION "6"
+/* se_sections.c */
+void out(const char *format, ...);
+void SETimingSections(void);
+
+#define VERSION "7"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -261,7 +265,7 @@ static long ticksPerS100;
 static char outText[131072];
 static size_t outLength;
 
-static void out(const char *format, ...)
+void out(const char *format, ...)
 {
 	char line[256];
 	va_list args;
@@ -1718,6 +1722,10 @@ int main(void)
 	PrintSummary();
 	PrintTables();
 	PrintScans();
+	if (compact68k)
+	{
+		SETimingSections();
+	}
 	SaveResults();
 	printf("\nSaved to \"BusTiming Results\". Press Return to quit.\n");
 	getchar();

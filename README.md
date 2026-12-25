@@ -9,6 +9,13 @@ instruction fetches with the instruction cache off, data cache line
 fills (68030 and 68040), reads that alternate between two places in the
 RAM or in the screen, and how much the RAM refresh slows reads.
 
+On the Macintosh Plus, SE and Classic it then runs the sections of
+SETiming v2, which it replaces: 68000 instructions with the video taking
+its share of the RAM, accesses with fillers, common system calls, each
+phase of a SCSI command, and the File Manager. They write a scratch file,
+"SETiming Scratch", next to the application and delete it at the end.
+`se_compare.py` puts these sections of two results files side by side.
+
 The results help the [Snow](https://github.com/twvd/snow) emulator get the
 speed of these accesses right. The program changes nothing on your Mac:
 it only reads registers, and only writes back values that a register (or
@@ -29,7 +36,8 @@ the screen) already holds.
    Copy the application to the hard disk first if you like: it writes its
    results next to itself, so a write-protected floppy won't do.
 5. **Don't touch the mouse or the keyboard** until it says it is done. It
-   takes under a minute. It first waits 5 seconds to measure the VIA
+   takes under a minute, and about two and a half minutes on a Plus, SE
+   or Classic. It first waits 5 seconds to measure the VIA
    clock against the clock of the Mac.
 6. When it says "Saved", press Return to quit.
 
