@@ -28,7 +28,7 @@
 void out(const char *format, ...);
 void SETimingSections(void);
 
-#define VERSION "7"
+#define VERSION "7.1"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -1393,12 +1393,15 @@ static int32_t GapDns(int ki)
 	return regTarget->r[ki].minDns - regTarget->r[0].minDns;
 }
 
-/* Clocks of a filler: move.l d1,d5 from the cache, or fetched on the 68000 */
+/*
+ * Clocks of a filler: move.l d1,d5 from the cache, or fetched on the 68000.
+ * The Portable's RAM adds 1 wait state to the fetch.
+ */
 static int FillerClocks(void)
 {
 	if (cpuType <= 2)
 	{
-		return 4;
+		return machType == MACH_PORTABLE ? 5 : 4;
 	}
 	return cpuType >= 5 ? 1 : 2;
 }
