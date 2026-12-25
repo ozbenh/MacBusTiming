@@ -22,8 +22,9 @@
 #include <Memory.h>
 #include <OSUtils.h>
 #include <Traps.h>
+#include <Quickdraw.h>
 
-#define VERSION "5"
+#define VERSION "6"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -1128,6 +1129,39 @@ static const struct
 };
 
 /*
+ * Screen pairs: reads of the first byte of the screen in turn with reads at
+ * a distance from it. Where the two are in different rows of the VRAM and
+ * the VRAM keeps one row open, every read opens a row.
+ */
+static const struct
+{
+	uint32_t distance;
+	const char *name;
+} screenPairs[] =
+{
+	{4, "4 B"},
+	{256, "256 B"},
+	{512, "512 B"},
+	{1024, "1 KB"},
+	{2048, "2 KB"},
+	{4096, "4 KB"},
+	{65536, "64 KB"},
+};
+
+/* Bytes of the main screen's frame buffer, 0 without Color QuickDraw */
+static uint32_t ScreenBytes(void)
+{
+	if (GestaltOr('qd  ', 0) < 0x100)
+	{
+		return 0;
+	}
+	GDHandle gd = GetMainDevice();
+	PixMapHandle pm = (**gd).gdPMap;
+	Rect r = (**pm).bounds;
+	return (uint32_t)((**pm).rowBytes & 0x3FFF) * (uint32_t)(r.bottom - r.top);
+}
+
+/*
  * Top of the RAM: its logical size, or MemTop without Gestalt 'lram'. In
  * the 24-bit address map the RAM ends at 8 MB, or at the RAM buffer on the
  * LC and LC II, whose 24-bit map has 10 MB of RAM.
@@ -1189,6 +1223,15 @@ static void BuildTargets(void)
 		AddTarget("Screen write", screen, KIND_WRITE, PRE_WSRC, screen, 0);
 		AddTarget("Screen read.l", screen, KIND_READ, PRE_NONE, NULL, 0)->size = 4;
 		AddTarget("Screen write.l", screen, KIND_WRITE, PRE_WSRC, screen, 0)->size = 4;
+		uint32_t bytes = ScreenBytes();
+		for (int i = 0; i < (int)(sizeof(screenPairs) / sizeof(screenPairs[0])); i++)
+		{
+			if (screenPairs[i].distance < bytes)
+			{
+				snprintf(name, sizeof(name), "Screen pair +%s", screenPairs[i].name);
+				AddTarget(name, screen, KIND_READ, PRE_NONE, NULL, 0)->addr2 = screen + screenPairs[i].distance;
+			}
+		}
 	}
 	if (cpuType >= 3)
 	{
@@ -1416,6 +1459,12 @@ static void PrintHeader(void)
 	}
 	out("Screen $%08lX, RAM buffer $%08lX, RAM top $%08lX\n", (unsigned long)screen,
 			(unsigned long)ramBuf, (unsigned long)RamTop());
+	if (ScreenBytes())
+	{
+		PixMapHandle pm = (**GetMainDevice()).gdPMap;
+		out("Screen %d bits per pixel, row $%X bytes, $%lX bytes\n", (**pm).pixelSize,
+				(**pm).rowBytes & 0x3FFF, (unsigned long)ScreenBytes());
+	}
 	out("VIA1 $%08lX IER $%02X\n", (unsigned long)via, viaIER);
 	out("VIA2 %s $%08lX\n", hasVia2 ? "yes" : "no", (unsigned long)via2);
 	out("SCC %s rd $%08lX wr $%08lX\n", hasScc ? "yes" : "no", (unsigned long)sccRd, (unsigned long)sccWr);
