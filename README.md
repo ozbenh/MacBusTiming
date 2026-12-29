@@ -108,3 +108,28 @@ which the framing started anew: DE 0 (or 8 and more: the whole DE came before th
 F5 2 or 3, EA 4, D5 5, AA 6 or 7. A second series keeps the status read where MacRacquetball has it and
 leaves Q6 high for longer, which shows whether the new framing starts when Q6 goes high or when it goes
 low again. Each read IWMCheck makes fails on purpose, and the driver tries it again.
+
+## IWMCheck v2
+
+`IWMCheck2.bin`, for the Plus, SE, SE FDHD and Classic, run from the hard disk with a floppy emulator
+playing `IWMCheck2.moof` (made by `iwmcheck2_disk.py` from a blank 400K HFS volume "IWM Test" that Snow
+wrote as a MOOF). On tracks 40 to 45 of that disk each address field's DE AA is followed by a test
+pattern, then six sync bytes and the data field: MacRacquetball's two trailers (40), MIDIMAC's (41),
+Illustrator's E7 9F F9 F9 95 A5 (42), 24 ones then bits that don't repeat (43), 0 then 001 repeated (44),
+and runs of 3, 4, 5, 6 or 8 zeros (45).
+
+As v1, it runs in the Sony driver's JRdData. It waits for the AA after an address field's checksum,
+does the accesses under test, and records the next 8 bytes and what the accesses read:
+
+1. Pulse start: Q6H then Q6L 8 clocks later, 0 to 48 clocks after the poll that saw AA, in 2-clock
+   steps, and no access at all, on tracks 40 to 44; and v1's MacRacquetball timing.
+2. L6 high time: Q6H then Q6L 4, 8, then 10 to 64 clocks later.
+3. Status read: Q6H, Q7L 8 clocks later (the status), Q6L 8 clocks after that, 0 to 16 clocks after
+   the poll.
+4. Data register: `movep.l` reads Q6L 4 times 4 clocks apart, right after the poll and as the poll
+   itself; two reads 8 to 20 clocks apart; reads of Q6H, Q7L (with L6 high) and CA0H.
+5. Zero runs, read with no access, 500 times.
+
+The 2-clock steps come from `tst.b -(an)`, whose access is 2 clocks later than that of `tst.b (an)`.
+It writes "IWMCheck v2 Results": one line per sample, the configuration, the track and sector nibbles,
+4 bytes read by the accesses and the 8 bytes read after, each section as soon as it ends.

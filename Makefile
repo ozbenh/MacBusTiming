@@ -7,7 +7,7 @@ LDFLAGS=-lRetroConsole
 RINCLUDES=$(RETRO68)/m68k-apple-macos/RIncludes
 REZFLAGS=-I$(RINCLUDES)
 
-all: BusTiming.bin LC475Check.bin IWMCheck.bin BusTiming-1.4MB.img
+all: BusTiming.bin LC475Check.bin IWMCheck.bin IWMCheck2.bin BusTiming-1.4MB.img
 
 BusTiming.bin: BusTiming.code.bin
 	$(REZ) $(REZFLAGS) \
@@ -70,6 +70,19 @@ iwmcheck.o: iwmcheck.c
 iwm_call.o: iwm_call.s
 	$(CC) -c $< -o $@
 
+IWMCheck2.bin: IWMCheck2.code.bin
+	$(REZ) $(REZFLAGS) \
+		--copy "IWMCheck2.code.bin" \
+		"$(RINCLUDES)/Retro68APPL.r" \
+		-t "APPL" -c "????" \
+		-o IWMCheck2.bin --cc "._IWMCheck2.ad" --cc IWMCheck2.dsk
+
+IWMCheck2.code.bin: iwmcheck2.o iwm_call.o
+	$(RETRO68)/bin/m68k-apple-macos-g++ $^ -o $@ $(LDFLAGS)
+
+iwmcheck2.o: iwmcheck2.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
 .PHONY: clean
 clean:
-	rm -f IWMCheck.bin IWMCheck.code.bin IWMCheck.code.bin.gdb IWMCheck.ad ._IWMCheck.ad IWMCheck.dsk LC475Check.bin LC475Check.code.bin LC475Check.code.bin.gdb LC475Check.ad ._LC475Check.ad LC475Check.dsk BusTiming-1.4MB.img BusTiming.bin BusTiming.code.bin BusTiming.code.bin.gdb *.o BusTiming.ad ._BusTiming.ad BusTiming.dsk
+	rm -f IWMCheck.bin IWMCheck.code.bin IWMCheck.code.bin.gdb IWMCheck.ad ._IWMCheck.ad IWMCheck.dsk IWMCheck2.bin IWMCheck2.code.bin IWMCheck2.code.bin.gdb IWMCheck2.ad ._IWMCheck2.ad IWMCheck2.dsk LC475Check.bin LC475Check.code.bin LC475Check.code.bin.gdb LC475Check.ad ._LC475Check.ad LC475Check.dsk BusTiming-1.4MB.img BusTiming.bin BusTiming.code.bin BusTiming.code.bin.gdb *.o BusTiming.ad ._BusTiming.ad BusTiming.dsk
