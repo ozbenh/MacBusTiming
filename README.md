@@ -133,3 +133,33 @@ does the accesses under test, and records the next 8 bytes and what the accesses
 The 2-clock steps come from `tst.b -(an)`, whose access is 2 clocks later than that of `tst.b (an)`.
 It writes "IWMCheck v2 Results": one line per sample, the configuration, the track and sector nibbles,
 4 bytes read by the accesses and the 8 bytes read after, each section as soon as it ends.
+
+## IWMCheck v3
+
+`IWMCheck3.bin`, for the Plus, SE, SE FDHD and Classic, run from a hard disk with a floppy emulator
+playing `IWMCheck3.moof` (made by `iwmcheck3_disk.py` from the same blank volume). Tracks 40 to 45 are
+those of the v2 disk. The new ones have, after each address field's DE AA: 1x6 0^k 1x80 with
+k = 2, 3, 4, 5, 6, 8 (tracks 32 to 37), 120 ones (38), 01 repeated (39), and 1x8 00 1 0^k 1x16 with
+k = 10 to 64 by sector (46). It is a Toolbox application with its own window (no console library).
+
+As v2, it runs in the Sony driver's JRdData. The anchor is now a `movep.l` poll of Q6L (4 reads 4 clocks
+apart) that stops when any of the 4 reads has D7 set; the 4 bytes are kept. The accesses under test come
+after a delay of shifts (`lsr.l`, 8 + 2n clocks with a single RAM access), so they move in 2-clock steps:
+
+- E: L6 pulses of exactly 4 clocks (`cmpm.b`: Q6H, Q6L), exactly 8 (`cmpm.l`: two word reads of Q6H,
+  then two of Q6L) and 16 (Q6H, `addq`, Q6L), at delays 8 to 22, on all ones, 100 samples each.
+- D: the same pulses moved over a gap of k zeros and past it, k = 2 to 8, 14 samples each.
+- C: a real status read (Q6H, Q7L, Q6L) and a plain pulse (Q6H, Q6H, Q6L) with the same bus timing,
+  taken in turn, on tracks 40 and 41, 300 samples each per track.
+- F: Q6H, then 12 reads of Q7L (three `movep.l`), then Q6L: the status sense bit, which follows the
+  drive's RD, as the driver leaves RDDATA selected, over all ones, 01, 001 and a gap of 8 zeros.
+- G: the time of 3 turns between passes of one address field, with VIA timer 2, on a track of each
+  speed zone; the results give the track's bit count, so the cell length.
+- H: zero runs of 10 to 64 cells, read with no access.
+- v2: v2's `movep` as poll, and Q6H Q7L CA0H.
+
+It borrows VIA timer 2 from the Time Manager while interrupts are masked and gives it back as BusTiming
+does, and takes each section's real time from the clock chip (Ticks stop while interrupts are masked).
+Each run writes a new file, "IWMCheck v3 Results N", one line per sample: the configuration, the track
+and sector nibbles, the index (0 to 3) of the first anchor read with D7 set, the 4 anchor bytes, what the
+accesses read (`-` if nothing) and the 8 bytes read after. A run takes about 9 minutes on an SE.

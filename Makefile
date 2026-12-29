@@ -7,7 +7,7 @@ LDFLAGS=-lRetroConsole
 RINCLUDES=$(RETRO68)/m68k-apple-macos/RIncludes
 REZFLAGS=-I$(RINCLUDES)
 
-all: BusTiming.bin LC475Check.bin IWMCheck.bin IWMCheck2.bin BusTiming-1.4MB.img
+all: BusTiming.bin LC475Check.bin IWMCheck.bin IWMCheck2.bin IWMCheck3.bin BusTiming-1.4MB.img
 
 BusTiming.bin: BusTiming.code.bin
 	$(REZ) $(REZFLAGS) \
@@ -83,6 +83,25 @@ IWMCheck2.code.bin: iwmcheck2.o iwm_call.o
 iwmcheck2.o: iwmcheck2.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+IWMCheck3.bin: IWMCheck3.code.bin
+	$(REZ) $(REZFLAGS) \
+		--copy "IWMCheck3.code.bin" \
+		"$(RINCLUDES)/Retro68APPL.r" \
+		-t "APPL" -c "????" \
+		-o IWMCheck3.bin --cc "._IWMCheck3.ad" --cc IWMCheck3.dsk
+	python3 macbin2.py IWMCheck3.bin
+
+# A Toolbox application: no console library
+IWMCheck3.code.bin: iwmcheck3.o iwm3_call.o
+	$(RETRO68)/bin/m68k-apple-macos-g++ $^ -o $@
+
+# No C library: keep GCC from turning loops into memset calls
+iwmcheck3.o: iwmcheck3.c
+	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -c $< -o $@
+
+iwm3_call.o: iwm3_call.s
+	$(CC) -c $< -o $@
+
 .PHONY: clean
 clean:
-	rm -f IWMCheck.bin IWMCheck.code.bin IWMCheck.code.bin.gdb IWMCheck.ad ._IWMCheck.ad IWMCheck.dsk IWMCheck2.bin IWMCheck2.code.bin IWMCheck2.code.bin.gdb IWMCheck2.ad ._IWMCheck2.ad IWMCheck2.dsk LC475Check.bin LC475Check.code.bin LC475Check.code.bin.gdb LC475Check.ad ._LC475Check.ad LC475Check.dsk BusTiming-1.4MB.img BusTiming.bin BusTiming.code.bin BusTiming.code.bin.gdb *.o BusTiming.ad ._BusTiming.ad BusTiming.dsk
+	rm -f IWMCheck.bin IWMCheck.code.bin IWMCheck.code.bin.gdb IWMCheck.ad ._IWMCheck.ad IWMCheck.dsk IWMCheck2.bin IWMCheck2.code.bin IWMCheck2.code.bin.gdb IWMCheck2.ad ._IWMCheck2.ad IWMCheck2.dsk IWMCheck3.bin IWMCheck3.code.bin IWMCheck3.code.bin.gdb IWMCheck3.ad ._IWMCheck3.ad IWMCheck3.dsk LC475Check.bin LC475Check.code.bin LC475Check.code.bin.gdb LC475Check.ad ._LC475Check.ad LC475Check.dsk BusTiming-1.4MB.img BusTiming.bin BusTiming.code.bin BusTiming.code.bin.gdb *.o BusTiming.ad ._BusTiming.ad BusTiming.dsk
