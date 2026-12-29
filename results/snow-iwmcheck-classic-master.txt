@@ -1,0 +1,38 @@
+IWMCheck v1
+Gestalt machine 17, processor 1
+ROM checksum A49F9914, version 0276
+Drive 1: driver -5, flags 00 02 01 FF
+Drive 2: driver -5, flags 00 00 01 FF
+Drive 8: driver -33, flags 00 08 01 00
+Reading the disk in drive 1
+Running: under a minute. Don't touch the mouse or keyboard.
+7 reads, 108 driver calls, 97 timeouts, 0 bus errors, 17 s
+
+Framing restarts after (bits): first byte read after the status read
+status read               n  0/8+     1   2-3     4     5   6-7 other
+none (RAM read)         150   150     0     0     0     0     0     0
+MacRacquetball          150     0   110    40     0     0     0     0
+1 NOPs later            150     0    64    86     0     0     0     0
+2 NOPs later            150     0    53    97     0     0     0     0
+3 NOPs later            150     0     0   150     0     0     0     0
+4 NOPs later            150     0     0   150     0     0     0     0
+5 NOPs later            150     0     0   148     2     0     0     0
+6 NOPs later            150     0     0   128    22     0     0     0
+7 NOPs later            150     0     0   104    46     0     0     0
+8 NOPs later            150     0     0    56    94     0     0     0
+9 NOPs later            150     0     0    32    97    21     0     0
+10 NOPs later           150     0     0    12    92    46     0     0
+11 NOPs later           150     0     0     1    74    75     0     0
+12 NOPs later           150     0     0     0    44    88    18     0
+Q6 high 1 NOPs longer   150     0   112    38     0     0     0     0
+Q6 high 2 NOPs longer   150     0   111    39     0     0     0     0
+Q6 high 3 NOPs longer   150     0   110    40     0     0     0     0
+Q6 high 4 NOPs longer   150     0   108    42     0     0     0     0
+Q6 high 5 NOPs longer   150     0   108    42     0     0     0     0
+Q6 high 6 NOPs longer   150     0   105    45     0     0     0     0
+Q6 high 7 NOPs longer   150     0   106    44     0     0     0     0
+Q6 high 8 NOPs longer   150     0   112    38     0     0     0     0
+Q6 high 9 NOPs longer   150     0   109    41     0     0     0     0
+Q6 high 10 NOPs longer  150     0   117    33     0     0     0     0
+Q6 high 11 NOPs longer  150     0   115    35     0     0     0     0
+Q6 high 12 NOPs longer  150     0   105    45     0     0     0     0

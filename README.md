@@ -85,3 +85,26 @@ restart. It looks at addresses and registers nothing documents, and at how two i
 do that it makes the idle SCSI chip raise an interrupt for a moment, with interrupts masked. Please
 restart the Mac when it's done, and send the file "LC475Check Results" it writes next to itself. Run
 it from a disk that isn't locked.
+
+## IWMCheck
+
+A third program, on its own disk (`IWMCheck.dsk`, or `IWMCheck.bin`), for the Plus, SE, SE FDHD and
+Classic. It finds out when reading the status register of the IWM (or of the SWIM in its IWM mode) makes
+it frame the bits from the disk anew, which some copy protections rely on. It only reads the disk, and
+takes under a minute.
+
+1. Start the Mac from its hard disk, with no floppy in the drives (a floppy without a System on it is
+   ejected at startup).
+2. Then insert any 400K or 800K floppy, or `IWMCheck.dsk` written to a floppy or put in a floppy
+   emulator. It reads the disk that holds the program, or else the first floppy it finds.
+3. Run IWMCheck from a disk that isn't locked, and don't touch the mouse or the keyboard until it says
+   it is done. Send the file "IWMCheck Results" it writes next to itself.
+
+The Sony driver moves the head and starts the motor for a read, and calls IWMCheck in place of reading
+the data field (the JRdData vector, as MacRacquetball does). IWMCheck then waits for the checksum byte of
+an address field, reads the status register a set number of NOPs later, and records the byte read after
+it. As an address field ends with DE AA, that byte gives the number of bits after the checksum byte at
+which the framing started anew: DE 0 (or 8 and more: the whole DE came before the status read), BD 1,
+F5 2 or 3, EA 4, D5 5, AA 6 or 7. A second series keeps the status read where MacRacquetball has it and
+leaves Q6 high for longer, which shows whether the new framing starts when Q6 goes high or when it goes
+low again. Each read IWMCheck makes fails on purpose, and the driver tries it again.
