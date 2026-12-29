@@ -1,0 +1,65 @@
+IWMCheck v1
+Gestalt machine 5, processor 1
+ROM checksum B2E362A8, version 0276
+Drive 1: driver -5, flags FF 02 01 FF
+Drive 8: driver -35, flags 00 08 01 00
+Drive 9: driver -34, flags 00 08 01 00
+Drive 10: driver -33, flags 00 08 01 00
+Drive 3: driver -42, flags 00 08 00 00
+Reading the disk in drive 1
+Running: under a minute. Don't touch the mouse or keyboard.
+6 reads, 108 driver calls, 97 timeouts, 0 bus errors, 15 s
+
+Framing restarts after (bits): first byte read after the status read
+status read               n  0/8+     1   2-3     4     5   6-7 other
+none (RAM read)         150   150     0     0     0     0     0     0
+MacRacquetball          150     0    27     0     0     0     0   123
+1 NOPs later            150     2    18     0     0     0     0   130
+2 NOPs later            150     0     0     0     0     0     0   150
+3 NOPs later            150     0     0     0     0     0     0   150
+4 NOPs later            150     0     0     0     0     4     0   146
+5 NOPs later            150     0     0     0     0     5     0   145
+6 NOPs later            150     0     0     0     0     7     0   143
+7 NOPs later            150     0     0     0     0    17     0   133
+8 NOPs later            150     0     0     0     0     7     0   143
+9 NOPs later            150     0     0     0     0    16     0   134
+10 NOPs later           150     2     0     0     0     7     0   141
+11 NOPs later           150     2     0     0     0     4     0   144
+12 NOPs later           150     5     0     0     0     9     0   136
+Q6 high 1 NOPs longer   150     0    13     0     0     0     0   137
+Q6 high 2 NOPs longer   150     0     0     0     0     0     0   150
+Q6 high 3 NOPs longer   150     0     0    13     0     0     0   137
+Q6 high 4 NOPs longer   150     0     0    56     0     1     0    93
+Q6 high 5 NOPs longer   150     0     0    82     0     8     0    60
+Q6 high 6 NOPs longer   150     0     0    69    18    19     0    44
+Q6 high 7 NOPs longer   150     0     0    49    54    26     0    21
+Q6 high 8 NOPs longer   150     0     0    27    72    32     0    19
+Q6 high 9 NOPs longer   150     0     0    19    52    31     6    42
+Q6 high 10 NOPs longer  150     0     0     6    56    51     4    33
+Q6 high 11 NOPs longer  150     0     0     4    39    80     2    25
+Q6 high 12 NOPs longer  150     0     0     0    32    85    15    18
+Other bytes, MacRacquetball: DD AB FC x11 DD A9 FE x21 FD A9 FE x46 FD AB FC x25 FA A9 FE x8 FA AB FC x12
+Other bytes, 1 NOPs later: FD A9 FE x49 DD AB FC x21 DD A9 FE x32 FA A9 FE x7 FD AB FC x17 FA AB FC x4
+Other bytes, 2 NOPs later: DD A9 FE x54 CD A9 FE x4 DD AB FC x27 FD A9 FE x40 FD AB FC x22 D6 AA FF x2
+Other bytes, 3 NOPs later: DD AB FC x34 CD AB FC x8 DD A9 FE x67 CD A9 FE x9 FD A9 FE x15 FA AB FC x4
+Other bytes, 4 NOPs later: FD A9 FE x8 DD AB FC x40 DD A9 FE x84 DA A9 FE x3 CD AB FC x2 FD AB FC x4
+Other bytes, 5 NOPs later: DD AB FC x41 DD A9 FE x79 CD AB FC x4 CD A9 FE x11 D6 AA FF x5 DA A9 FE x2
+Other bytes, 6 NOPs later: DD A9 FE x80 DA AB FC x5 DD AB FC x37 DA A9 FE x10 DA AA FF x2 CD A9 FE x5
+Other bytes, 7 NOPs later: DA A9 FE x3 DD A9 FE x75 DD AB FC x36 CD AB FC x4 DA AB FC x2 CD A9 FE x7
+Other bytes, 8 NOPs later: DD AB FC x49 DD A9 FE x83 CD A9 FE x4 D9 A9 FE x3 D9 AB FC x3 D6 AA FF x1
+Other bytes, 9 NOPs later: DD A9 FE x72 DD AB FC x34 D9 AB FC x3 DA AA FF x2 D9 A9 FE x9 DA A9 FE x7
+Other bytes, 10 NOPs later: DD A9 FE x73 D9 A9 FE x9 DD AB FC x50 DA A9 FE x5 DA AB FC x1 D9 AB FC x2
+Other bytes, 11 NOPs later: DD A9 FE x83 DA AA FF x3 DD AB FC x45 DF A9 FE x2 D9 A9 FE x8 D9 AB FC x3
+Other bytes, 12 NOPs later: DF A9 FE x15 DD A9 FE x62 DD AB FC x34 DA A9 FE x7 DF AB FC x7 D9 A9 FE x4
+Other bytes, Q6 high 1 NOPs longer: FA A9 FE x39 DA AB FC x1 FD A9 FE x30 FA AB FC x21 FD AB FC x13 DD A9 FE x21
+Other bytes, Q6 high 2 NOPs longer: DD A9 FE x13 FA A9 FE x65 FA AB FC x31 DD AB FC x6 CD A9 FE x7 CD AB FC x6
+Other bytes, Q6 high 3 NOPs longer: FA AB FC x28 FA A9 FE x57 BA A9 FE x4 DA A9 FE x24 DA AB FC x13 BA AB FC x3
+Other bytes, Q6 high 4 NOPs longer: FA A9 FE x32 FA AB FC x13 CA A9 FE x1 DA AB FC x18 BA A9 FE x5 DA A9 FE x22
+Other bytes, Q6 high 5 NOPs longer: FA AB FC x9 DA AB FC x6 DA A9 FE x23 CA A9 FE x1 FA A9 FE x18 BA AB FC x1
+Other bytes, Q6 high 6 NOPs longer: B5 A7 FB x8 DA A9 FE x7 FA AB FC x6 DA AB FC x5 CA A9 FE x2 FA A9 FE x15
+Other bytes, Q6 high 7 NOPs longer: CA A9 FE x3 C5 A7 FB x2 DA A9 FE x7 CA AF F3 x2 DA AB FC x3 CA AB FC x1
+Other bytes, Q6 high 8 NOPs longer: C5 A7 FB x5 B5 A7 FB x6 B5 AF F3 x1 C5 AF F3 x2 CA AF F3 x2 CA A7 FB x3
+Other bytes, Q6 high 9 NOPs longer: CA AF F3 x11 CA A7 FB x26 B5 A7 FB x5
+Other bytes, Q6 high 10 NOPs longer: CA A7 FB x20 CA AF F3 x12 C5 A7 FB x1
+Other bytes, Q6 high 11 NOPs longer: CA AF F3 x6 CA A7 FB x18 C5 A7 FB x1
+Other bytes, Q6 high 12 NOPs longer: CA A7 FB x10 95 9F EF x5 95 BF CF x2 CA AF F3 x1
