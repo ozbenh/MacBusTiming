@@ -191,10 +191,12 @@ It drives the IWM and the drive itself, from the IWM specification rev 19, the 8
 interrupts masked: it enables the drive, turns the motor on if it is off and waits for /READY,
 recalibrates to track 0 the first time (step out until /TK0) and steps in one track at a time, reads
 an address field to check the track, and times a turn with VIA timer 2 (two passes of an address
-field; side 1 uses side 0's turn). It then writes the track in one go through the IWM write state
-(Q7H with the first byte, then each byte when the handshake register says the buffer is empty; an
-underrun stops it), and reads the track back for a turn to compare each sector's address and data
-field nibbles with the image's.
+field; side 1 uses side 0's turn). After turning the motor on, it waits 50 ms before it looks at
+/READY, which may still be low that long after the motor last went off, then up to 2 s for /READY (600
+ms at most, ERS 669-0452-A, 3.4.4), and tries twice; it waits for /READY again just before the write.
+It then writes the track in one go through the IWM write state (Q7H with the first byte, then each
+byte when the handshake register says the buffer is empty; an underrun stops it), and reads the track
+back for a turn to compare each sector's address and data field nibbles with the image's.
 
 A turn of a real drive holds turn time / 2 us cells, not the MOOF track's bit count. Copy protections
 live in the bits around and between sectors (unusual nibbles, long zero runs, odd sync), so only
@@ -223,8 +225,10 @@ motor off, disables the drive and ejects the disk.
 Each run writes "MOOFWrite Log N" next to it, one line per track: the bits in the image, the turn in
 VIA clocks and cells, where the write starts and the length of that sync area, the sync groups taken
 out and where (bit positions in the image), the bits the end runs over, bytes written and their time,
-and the sectors read back the same. Checking the image takes about 45 s; writing takes about 100 s
-for one side on an SE and 4 minutes for two sides (a little more on a Plus).
+the sectors read back the same, whether the motor had to be started and how long /READY took, and the
+time since the track before. The log is kept in memory while writing and saved at the end, so that the
+pause between tracks stays short and the motor keeps turning. Checking the image takes about 45 s;
+writing takes about 100 s for one side on an SE and 4 minutes for two sides (a little more on a Plus).
 
 In Snow, a track keeps its length in bits and a bit takes 16 or 16.5 (17 on the Plus) CPU clocks by
 zone, while the IWM writes 16-clock cells: a file named "MOOFWrite Snow" next to the program makes it

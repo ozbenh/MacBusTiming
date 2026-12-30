@@ -42,7 +42,7 @@
 #include <TextUtils.h>
 #include <Windows.h>
 
-#define kVersion "2"
+#define kVersion "3"
 
 enum
 {
@@ -137,6 +137,7 @@ enum
 {
 	kViaMs = 783,
 	kReadyWait = 2 * 783360L,
+	kReadyValid = 50 * 783L,
 	kStepWait = 600 * 783L
 };
 
@@ -167,7 +168,7 @@ enum
 	kScreenLines = 24,
 	kLineChars = 80,
 	kFontMonaco = 4,
-	kTextSize = 4096,
+	kTextSize = 65536L,
 	kConfirmAlert = 128,
 	kConfirmWrite = 2
 };
@@ -228,6 +229,9 @@ typedef struct TrackReport
 	short	verified;
 	short	differ;
 	short	spinUps;
+	long	spinVia;
+	long	readyVia;
+	long	pauseTicks;
 	short	status;
 } TrackReport;
 
@@ -303,6 +307,7 @@ static Boolean	Sense(short reg);
 static void		SendCommand(short command, Boolean value);
 static Boolean	WaitSense(short reg, Boolean value, unsigned long clocks);
 static Boolean	StartDrive(void);
+static Boolean	StartMotor(void);
 static Boolean	Step(void);
 static Boolean	Recalibrate(void);
 static Boolean	SeekTo(short track);
@@ -313,6 +318,7 @@ static long		ParkHead(void);
 static long		StopDrive(void);
 static void		LeaveDrive(void);
 static void		VerifyTrack(void);
+static void		AddDriveNotes(void);
 static void		ReportTrack(void);
 static short	WriteAll(void);
 
@@ -411,7 +417,7 @@ static unsigned short	gTimerLast;
 static unsigned long	gBorrowed;
 
 // The results
-static char				gText[kTextSize];
+static char				*gText;
 static long				gTextLength;
 static Str255			gResultsName;
 static short			gResultsRef;
@@ -2007,8 +2013,7 @@ static Boolean StartDrive(void)
 	}
 	if (Sense(kRegMotorOn))
 	{
-		SendCommand(kCmdMotorOn, false);
-		gReport.spinUps++;
+		return StartMotor();
 	}
 	if (!WaitSense(kRegReady, false, kReadyWait))
 	{
@@ -2016,6 +2021,29 @@ static Boolean StartDrive(void)
 		return false;
 	}
 	return true;
+}
+
+// Turns the motor on and waits for /READY: low within 600 ms, with the motor
+// at speed; it may still be low up to 50 ms after the motor last went off
+// (ERS 669-0452-A, 3.4.4, T1 and T4). Twice if need be.
+static Boolean StartMotor(void)
+{
+	unsigned long	start = Elapse(0);
+	short			tries;
+
+	for (tries = 0; tries < 2; tries++)
+	{
+		SendCommand(kCmdMotorOn, false);
+		gReport.spinUps++;
+		WaitClocks(kReadyValid);
+		if (WaitSense(kRegReady, false, kReadyWait))
+		{
+			gReport.spinVia = Elapse(0) - start;
+			return true;
+		}
+	}
+	gReport.result = kNotReady;
+	return false;
 }
 
 // One track in the direction set: /STEP low, the drive sets it high again
@@ -2216,11 +2244,13 @@ static long TrackWork(void)
 		gReport.result = kLocked;
 		return 0;
 	}
-	if (Sense(kRegReady))
+	before = Elapse(0);
+	if (!WaitSense(kRegReady, false, kReadyWait))
 	{
 		gReport.result = kNotReady;
 		return 0;
 	}
+	gReport.readyVia = Elapse(0) - before;
 	// The head, which takes 100 us at most to settle after SEL changes
 	SelectRegister(gSide ? kRegReadHead1 : kRegReadHead0);
 	WaitClocks(kViaMs / 4);
@@ -2352,6 +2382,36 @@ static void VerifyTrack(void)
 	gReport.differ = gPlan->sectors - gReport.verified;
 }
 
+// The end of a track's line: motor start, /READY before the write, the time
+// since the work on the track before, and the IWM status
+static void AddDriveNotes(void)
+{
+	TrackReport	*r = &gReport;
+
+	if (r->spinUps > 0)
+	{
+		AddText(r->spinUps > 1 ? "; motor started twice, ready after " : "; motor started, ready after ");
+		AddDecimal(r->spinVia / kViaMs);
+		AddText(" ms");
+	}
+	if (r->readyVia > 2 * kViaMs)
+	{
+		AddText("; /READY low only after ");
+		AddDecimal(r->readyVia / kViaMs);
+		AddText(" ms before the write");
+	}
+	if (r->pauseTicks > 0)
+	{
+		AddText("; ");
+		AddDecimal(r->pauseTicks);
+		AddText(" ticks since the last track");
+	}
+	AddText("; status ");
+	AddHex((unsigned char)r->status);
+	AddText("\n");
+}
+
+// One line in the results, a shorter one on the screen
 // One line in the results, a shorter one on the screen
 static void ReportTrack(void)
 {
@@ -2382,9 +2442,7 @@ static void ReportTrack(void)
 	ScreenText(kResultText[r->result]);
 	if (r->bytes == 0 && r->turnVia == 0)
 	{
-		AddText("; status ");
-		AddHex((unsigned char)r->status);
-		AddText("\n");
+		AddDriveNotes();
 		ScreenText("\n");
 		return;
 	}
@@ -2447,13 +2505,7 @@ static void ReportTrack(void)
 		AddDecimal(r->differ);
 		AddText(" different or not found");
 	}
-	if (r->spinUps > 0)
-	{
-		AddText("; motor started");
-	}
-	AddText("; status ");
-	AddHex((unsigned char)r->status);
-	AddText("\n");
+	AddDriveNotes();
 
 	if (r->result == kTrackOk)
 	{
@@ -2485,6 +2537,7 @@ static short WriteAll(void)
 	short			written = 0;
 	short			t;
 	Boolean			ok = true;
+	unsigned long	done = 0;
 
 	gCalibrated = false;
 	for (t = 0; t < kTracks * 2 && ok; t++)
@@ -2512,6 +2565,10 @@ static short WriteAll(void)
 			break;
 		}
 
+		if (done != 0)
+		{
+			gReport.pauseTicks = TickCount() - done;
+		}
 		sr = SetSR(0x2700);
 		BorrowTimer();
 		result = CallGuarded(TrackWork);
@@ -2524,6 +2581,7 @@ static short WriteAll(void)
 		LeaveDrive();
 		ReturnTimer();
 		(void)SetSR(sr);
+		done = TickCount();
 
 		if (gNibbleCount > 0)
 		{
@@ -2540,7 +2598,6 @@ static short WriteAll(void)
 		{
 			ok = false;
 		}
-		WriteText();
 	}
 
 	sr = SetSR(0x2700);
@@ -2576,6 +2633,13 @@ int main(void)
 
 	InitScreen();
 	ScreenText("MOOFWrite v" kVersion "\n");
+	gText = (char *)NewPtr(kTextSize);
+	if (gText == NULL)
+	{
+		ScreenText("Not enough memory. Click or press a key to quit.\n");
+		(void)WaitForKey();
+		return 0;
+	}
 	gNoSaving = !CreateResults();
 	if (gNoSaving)
 	{
