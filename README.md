@@ -238,12 +238,28 @@ longer, the end of the write carries sync groups past the start. The write aims 
 its start, less 0.1 % of the turn, so that if the disk turns a little faster than when it was timed, a
 few old bits stay in the start's sync area instead of the write running over the next sector. A track
 without enough sync to take out is written whole, and its end runs over the bits after the start's
-sync; the log says how many. The sync between an address field and its data mark is never taken, even
-in a sector that doesn't decode. Every other bit, zero runs and odd patterns included, is written as
-in the image. Track 42 of `IWMCheck3.moof` (the v2 Illusions pattern) is 65200 bits, about 1650 more
-than a turn of zone 2 at nominal speed: 131 groups come out and the end runs about 230 bits over the
-next sector, whose address field is lost (so it is written twice). The other tracks fit with a drive
-within about 2 % of nominal speed.
+sync; the log says how many. A track with no sync area at all that is shorter than the turn gets zeros
+spread in front of its nibbles instead, one or two in front of a nibble that follows a one: the IWM
+skips zeros before a nibble, so the track keeps its nibbles, in the same order, and their count in a
+turn, which a protection may check (The Ancient Art of War counts the nibbles of a turn of its track
+79: 5805, from a track mastered with longer cells than the IWM writes). For a track that isn't
+standard, the log gives the nibbles of a turn in the image and in what was read back (the splice may
+add or lose one). The sync between an address field and its data mark is never taken, even in a sector
+that doesn't decode. Every other bit, zero runs and odd patterns included, is written as in the image.
+Track 42 of `IWMCheck3.moof` (the v2 Illusions pattern) is 65200 bits, about 1650 more than a turn of
+zone 2 at nominal speed: 131 groups come out and the end runs about 230 bits over the next sector,
+whose address field is lost (so it is written twice). The other tracks fit with a drive within about 2
+% of nominal speed.
+
+The tracks of a MOOF image all start at the same angle of the disk, and a protection may check where
+one track is against another (The Ancient Art of War times from an address field of track 78 to a mark
+on track 79). So each track is written at its angle from the track written before it: side 0 of the
+track before for side 0, side 0 of the same track for side 1. Before the step, with the head still on
+that track, it reads an address field, and notes when; the write then starts when the disk has turned
+as far past it as the image has the write's first bit past that address field, from the turn timed on
+the new track. Not on the first track of a zone, where the speed changes, nor after a motor start, nor
+when the track before has no address field of its own; the log says which track and sector each track
+was placed from, or that it wasn't. This waits up to a turn before each write.
 
 Safety: it never writes a mounted disk; it asks first, naming the drive and the image, with Cancel as
 the default button (Cancel ejects the disk). Before each track it checks the drive's sense registers:
@@ -272,4 +288,6 @@ disabling a drive doesn't stop its motor there. With a Snow changed so that it d
 before every track without the hold, and once with it. Tested in Snow with IWMCheck3.moof in each
 drive of the SE and SE FDHD and the external drive of the Plus and Classic, and with MacRacquetball
 (800K) and The Surgeon (400K) on Scratch disks 2 % shorter and longer than the images: every sector
-reads back bit for bit, and outside sync every track has the image's bits.
+reads back bit for bit, and outside sync every track has the image's bits. MacRacquetball, The Surgeon
+and The Ancient Art of War written there boot from the SE's internal drive and pass their checks. A
+one-sided Scratch image doesn't do in Snow: writing side 1 lands on its only side.

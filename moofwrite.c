@@ -24,8 +24,15 @@
 // The drive turns at its own speed, so a turn doesn't hold exactly the bits of
 // the MOOF track. The sectors are written bit for bit; the sync gaps between
 // them get 10-bit sync groups added or removed so that the whole track fills
-// one turn of this drive. Where the write meets its start, it covers the first
-// 48 bits it wrote with the same bits again.
+// one turn of this drive. A track with no sync gap that is shorter than the
+// turn gets single zeros between its nibbles instead, which the IWM skips: it
+// keeps its nibbles, and their count in a turn. Where the write meets its
+// start, it covers the first 48 bits it wrote with the same bits again.
+//
+// The tracks of a MOOF image all start at the same angle of the disk. Each
+// track is written at its angle from the one written before it: an address
+// field of that one is read before the step, and the write starts when the
+// disk has turned as far from it as the image says.
 //
 // Bus errors are caught around all of it, and the drive is stopped, the VIA
 // line and timer given back, before it returns.
@@ -44,7 +51,7 @@
 #include <TextUtils.h>
 #include <Windows.h>
 
-#define kVersion "5"
+#define kVersion "6"
 
 enum
 {
@@ -250,6 +257,13 @@ typedef struct TrackReport
 	short	gapDiffer;
 	Boolean	erased;
 	short	status;
+	long	stretched;
+	Boolean	aligned;
+	short	refTrack;
+	short	refSector;
+	long	angleWait;
+	long	imageNibbles;
+	long	readNibbles;
 } TrackReport;
 
 // A VBL task (Inside Macintosh II-350)
@@ -317,6 +331,8 @@ static Boolean	IsGroupAt(long pos);
 static short	CountGroups(long from, long length);
 static void		CopyGap(BitWriter *w, long from, long length, short remove);
 static void		CopyTrackBits(BitWriter *w, long from, long count);
+static long		CountPlaces(void);
+static void		StretchTrack(BitWriter *w, long zeros);
 static Boolean	BuildStream(void);
 static Boolean	FindDrive(void);
 static short	DiskInPlace(short drive);
@@ -348,11 +364,15 @@ static short	CheckTrack(void);
 static Boolean	MeasureTach(void);
 static Boolean	MeasureTurn(void);
 static Boolean	TurnFromTach(void);
+static void		FindReference(void);
+static unsigned long	ScaleToTurn(long pos, long bits, unsigned long turn);
+static void		WaitForAngle(void);
 static long		TrackWork(void);
 static long		ParkHead(void);
 static long		StopDrive(void);
 static void		LeaveDrive(void);
 static void		VerifyTrack(void);
+static void		CountTurnNibbles(void);
 static void		AddDriveNotes(void);
 static void		ReportTrack(void);
 static Boolean	TestsBusy(const unsigned char *code);
@@ -445,6 +465,12 @@ static long				gTachVia;
 static unsigned char	gSavedBufA;
 static long				gDataVia;
 static short			gDataFields;
+
+// The address field the track's angle is taken from: when it was read, and
+// where it is in the image's track
+static unsigned long	gRefTime;
+static long				gRefBit;
+static long				gRefBits;
 
 // VIA timer 2, while it is borrowed
 static Boolean			gTimerUsable;
@@ -1422,6 +1448,72 @@ static void CopyTrackBits(BitWriter *w, long from, long count)
 	}
 }
 
+// The nibbles of the track that follow a one, where zeros can go in front of
+// them. Elapse is called as it goes: this takes more than a timer 2 wrap.
+static long CountPlaces(void)
+{
+	long			n = gPlan->bits;
+	long			pos = 0;
+	long			places = 0;
+	long			at;
+	unsigned char	nibble;
+
+	while ((pos = NextNibble(gTrackBits, pos, n, &nibble, &at)) >= 0)
+	{
+		if (at > 0 && GetBit(gTrackBits, at - 1))
+		{
+			places++;
+			if ((places & 63) == 0)
+			{
+				(void)Elapse(0);
+			}
+		}
+	}
+	return places;
+}
+
+// Appends the track with zeros spread in front of the nibbles that follow a
+// one, at most two in a row: the IWM skips zeros before a nibble (IWM
+// specification rev 19), so it reads the same nibbles
+static void StretchTrack(BitWriter *w, long zeros)
+{
+	long			n = gPlan->bits;
+	long			places = CountPlaces();
+	long			pos = 0;
+	long			copied = 0;
+	long			added = 0;
+	long			k = 0;
+	long			at;
+	unsigned char	nibble;
+
+	while ((pos = NextNibble(gTrackBits, pos, n, &nibble, &at)) >= 0)
+	{
+		long	more;
+
+		if (at == 0 || !GetBit(gTrackBits, at - 1))
+		{
+			continue;
+		}
+		k++;
+		if ((k & 63) == 0)
+		{
+			(void)Elapse(0);
+		}
+		more = k * zeros / places - added;
+		if (more > 0)
+		{
+			PutBits(w, gTrackBits, copied, at - copied);
+			copied = at;
+			added += more;
+			while (more-- > 0)
+			{
+				PutBit(w, 0);
+			}
+		}
+	}
+	PutBits(w, gTrackBits, copied, n - copied);
+}
+
 // Makes the bits to write for a turn of gReport.cells cells, in gStream. Only
 // standard sync groups (1111111100) in sync areas between sectors are taken
 // out, when the turn is shorter than the track; all the other bits are
@@ -1558,23 +1650,32 @@ static Boolean BuildStream(void)
 		left--;
 	}
 
+	// No sync area, and the turn is longer: zeros between the nibbles
+	gReport.stretched = 0;
+	if (z < 0 && d > 0)
+	{
+		long	places = CountPlaces();
+
+		gReport.stretched = (d < 2 * places) ? d : 2 * places;
+	}
+
 	// tail: bits written after the track, over the start, so that the write
 	// ends kOverlapBits after where it started, in whole bytes; less 0.1 % of
 	// the turn, should the disk turn a little faster than when it was timed
-	gReport.tail = kOverlapBits + d + gReport.removed * kGroupBits - gReport.cells / 1000;
+	gReport.tail = kOverlapBits + d - gReport.stretched + gReport.removed * kGroupBits - gReport.cells / 1000;
 	if (gReport.tail < 16)
 	{
 		gReport.tail = 16;
 	}
-	total = n - gReport.removed * kGroupBits + gReport.tail;
+	total = n + gReport.stretched - gReport.removed * kGroupBits + gReport.tail;
 	gReport.tail += (8 - (total & 7)) & 7;
-	total = n - gReport.removed * kGroupBits + gReport.tail;
+	total = n + gReport.stretched - gReport.removed * kGroupBits + gReport.tail;
 	if (total / 8 + 2 > gStreamSize)
 	{
 		gReport.result = kTooBig;
 		return false;
 	}
-	gReport.spill = n - gReport.removed * kGroupBits - gReport.cells;
+	gReport.spill = n + gReport.stretched - gReport.removed * kGroupBits - gReport.cells;
 	gReport.overrun = gReport.spill + gReport.tail - room;
 	gReport.start = (start >= n) ? start - n : start;
 	gReport.startArea = (z >= 0) ? p->areaLength[z] : 0;
@@ -1583,19 +1684,26 @@ static Boolean BuildStream(void)
 	w.pos = 0;
 	pos = start;
 	gReport.edits = 0;
-	for (i = 0; i < count; i++)
+	if (gReport.stretched > 0)
 	{
-		CopyTrackBits(&w, pos, at[i] - pos);
-		CopyGap(&w, from[i], length[i], remove[i]);
-		pos = at[i] + length[i];
-		if (remove[i] > 0)
-		{
-			gEditAt[gReport.edits] = from[i];
-			gEditGroups[gReport.edits] = remove[i];
-			gReport.edits++;
-		}
+		StretchTrack(&w, gReport.stretched);
 	}
-	CopyTrackBits(&w, pos, start + n - pos);
+	else
+	{
+		for (i = 0; i < count; i++)
+		{
+			CopyTrackBits(&w, pos, at[i] - pos);
+			CopyGap(&w, from[i], length[i], remove[i]);
+			pos = at[i] + length[i];
+			if (remove[i] > 0)
+			{
+				gEditAt[gReport.edits] = from[i];
+				gEditGroups[gReport.edits] = remove[i];
+				gReport.edits++;
+			}
+		}
+		CopyTrackBits(&w, pos, start + n - pos);
+	}
 	if (z >= 0)
 	{
 		// More sync groups, as the area before start ends with one
@@ -2369,6 +2477,85 @@ static Boolean TurnFromTach(void)
 	return gReport.cells > 0;
 }
 
+// Reads an address field on the track written before this one, with the head
+// still on it: side 0 of the cylinder before for side 0, side 0 of this one
+// for side 1. Not on the first track of a speed zone, nor after a motor
+// start: the time from it to the write must be at this track's speed.
+static void FindReference(void)
+{
+	short			track = gSide ? gTrack : gTrack - 1;
+	TrackPlan		*ref;
+	unsigned char	fields[5];
+	short			i;
+
+	gReport.refTrack = track;
+	if (track < 0 || !gCalibrated || gHead != track || gReport.spinUps > 0
+		|| (gSide == 0 && gTrack % 16 == 0))
+	{
+		return;
+	}
+	ref = &gPlans[track * 2];
+	if (ref->sectors == 0)
+	{
+		return;
+	}
+	SelectRegister(kRegReadHead0);
+	WaitClocks(kViaMs);
+	if (FindAddress(gQ6L, fields, 2000) != 0)
+	{
+		return;
+	}
+	gRefTime = Elapse(0);
+	if (gDecode[fields[0]] != (track & 63))
+	{
+		return;
+	}
+	for (i = 0; i < ref->sectors && ref->number[i] != gDecode[fields[1]]; i++)
+	{
+	}
+	if (i == ref->sectors)
+	{
+		return;
+	}
+	// FindAddress returns after the mark and 5 nibbles: 64 bits from its D5
+	gRefBit = ref->start[i] + 64;
+	gRefBits = ref->bits;
+	if (gRefBit >= gRefBits)
+	{
+		gRefBit -= gRefBits;
+	}
+	gReport.refSector = gDecode[fields[1]];
+	gReport.aligned = true;
+}
+
+// pos of bits as VIA clocks of a turn, in 32 bits: pos / 8 * turn is below
+// 2^32 for 80000 bits and 160000 clocks (394 rpm)
+static unsigned long ScaleToTurn(long pos, long bits, unsigned long turn)
+{
+	return (unsigned long)(pos >> 3) * turn / (unsigned long)(bits >> 3);
+}
+
+// Waits until the stream's first bit, gReport.start of the image's track, is
+// at its angle from the reference, as the image has them
+static void WaitForAngle(void)
+{
+	unsigned long	turn = gReport.turnVia;
+	unsigned long	ref;
+	unsigned long	target;
+	unsigned long	now;
+
+	if (turn == 0)
+	{
+		gReport.aligned = false;
+		return;
+	}
+	ref = ScaleToTurn(gRefBit, gRefBits, turn);
+	target = ScaleToTurn(gReport.start, gPlan->bits, turn);
+	now = (ref + (Elapse(0) - gRefTime) % turn) % turn;
+	gReport.angleWait = (target + turn - now) % turn;
+	WaitClocks(gReport.angleWait);
+}
+
 // The work on a track, interrupts masked, timer 2 borrowed
 static long TrackWork(void)
 {
@@ -2376,9 +2563,19 @@ static long TrackWork(void)
 	long			nibbles;
 
 	gReport.result = kTrackOk;
+	gReport.refSector = -1;
 	if (!StartDrive())
 	{
 		return 0;
+	}
+	// A second try: back to the track before, for its reference
+	if (gAgain && gSide == 0 && gTrack > 0 && gHead == gTrack && !SeekTo(gTrack - 1))
+	{
+		return 0;
+	}
+	if (!gErase)
+	{
+		FindReference();
 	}
 	if (!SeekTo(gTrack))
 	{
@@ -2479,6 +2676,10 @@ static long TrackWork(void)
 	// The head, which takes 100 us at most to settle after SEL changes
 	SelectRegister(gSide ? kRegReadHead1 : kRegReadHead0);
 	WaitClocks(kViaMs / 4);
+	if (gReport.aligned)
+	{
+		WaitForAngle();
+	}
 	before = Elapse(0);
 	switch (WriteTrack(gIwm, gStream, gReport.bytes, &gReport.written))
 	{
@@ -2608,6 +2809,58 @@ static void LeaveDrive(void)
 	(void)gIwm[kPh3L];
 	gVia[kViaBufA] = (gVia[kViaBufA] & ~(kViaHeadSel | kViaDriveSel))
 		| (gSavedBufA & (kViaHeadSel | kViaDriveSel));
+}
+
+// The nibbles in a turn, which a copy protection may count: of the image's
+// track, as the IWM frames it going round from its 64th nibble on; and of
+// what was read back, as the distance between two passes of 32 nibbles
+static void CountTurnNibbles(void)
+{
+	long			n = gPlan->bits;
+	long			pos = 0;
+	long			first = -1;
+	long			count = 0;
+	long			at;
+	unsigned char	nibble;
+	short			k;
+
+	while ((pos = NextNibble(gTrackBits, pos, n + kWrapBits - 16, &nibble, &at)) >= 0)
+	{
+		count++;
+		if (first < 0 && count == 64)
+		{
+			first = at;
+			count = 0;
+		}
+		if (first >= 0 && at >= first + n)
+		{
+			gReport.imageNibbles = count;
+			break;
+		}
+	}
+	for (k = 0; k < 4 && gReport.imageNibbles > 0 && gReport.readNibbles == 0; k++)
+	{
+		long	base = k * 64L;
+		long	d;
+
+		for (d = gReport.imageNibbles - 300; d <= gReport.imageNibbles + 300; d++)
+		{
+			short	i;
+
+			if (base + d + 32 > gNibbleCount)
+			{
+				break;
+			}
+			for (i = 0; i < 32 && gNibbles[base + i] == gNibbles[base + d + i]; i++)
+			{
+			}
+			if (i == 32)
+			{
+				gReport.readNibbles = d;
+				break;
+			}
+		}
+	}
 }
 
 // Finds the sectors of the plan in what was read back: at each address
@@ -2820,6 +3073,12 @@ static void ReportTrack(void)
 		AddText(" at ");
 		AddDecimal(gEditAt[i]);
 	}
+	if (r->stretched > 0)
+	{
+		AddText("; ");
+		AddDecimal(r->stretched);
+		AddText(" zeros between nibbles");
+	}
 	AddText(r->edits ? "); tail " : "; tail ");
 	AddDecimal(r->tail);
 	if (r->overrun > 0)
@@ -2827,6 +3086,21 @@ static void ReportTrack(void)
 		AddText(", ");
 		AddDecimal(r->overrun);
 		AddText(" bits after the start's sync written over");
+	}
+	if (r->aligned)
+	{
+		AddText("; at its angle from sector ");
+		AddDecimal(r->refSector);
+		AddText(" of track ");
+		AddDecimal(r->refTrack);
+		AddText(", ");
+		AddDecimal(r->angleWait);
+		AddText(" VIA clocks waited");
+	}
+	else if (r->refTrack >= 0)
+	{
+		AddText("; not at its angle from track ");
+		AddDecimal(r->refTrack);
 	}
 	AddText("; wrote ");
 	AddDecimal(r->written);
@@ -2850,6 +3124,14 @@ static void ReportTrack(void)
 		AddText(", ");
 		AddDecimal(r->gapDiffer);
 		AddText(" with other nibbles in the 4 after the data field");
+	}
+	if (r->imageNibbles > 0)
+	{
+		AddText("; ");
+		AddDecimal(r->readNibbles);
+		AddText(" nibbles a turn read back (0: not found), ");
+		AddDecimal(r->imageNibbles);
+		AddText(" in the image");
 	}
 	if (r->cells - gPlan->bits > gPlan->bits / 200 || gPlan->bits - r->cells > gPlan->bits / 200)
 	{
@@ -3009,6 +3291,10 @@ static short WriteAll(void)
 			if (gNibbleCount > 0)
 			{
 				VerifyTrack();
+				if (!gPlan->standard)
+				{
+					CountTurnNibbles();
+				}
 			}
 			ReportTrack();
 			if (gReport.result != kTrackOk || (gReport.differ == 0 && !gReport.moved))
