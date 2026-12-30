@@ -14,13 +14,13 @@ def parse(path):
             seen = True
         if not seen:
             continue
-        m = re.match(r"([1-5])\. ", line)
+        m = re.match(r"([1-6])\. ", line)
         if m:
             sect = int(m[1])
             continue
         if sect is None:
             continue
-        width = {1: 20, 2: 18, 3: 26, 4: 18, 5: 26}[sect]
+        width = {1: 20, 2: 18, 3: 26, 4: 18, 5: 26, 6: 20}[sect]
         name = line[:width].strip()
         nums = re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", line[width:].split(" x")[0])
         if not name or not nums or re.match(r"ID \d|Disk|Volume|fillers|Timer|Raw", name):
@@ -34,6 +34,8 @@ def parse(path):
             rows[sect, name, "4 fill clk"] = nums[4]
         elif sect in (3, 5) and len(nums) in (1, 3):
             rows[sect, name, "us"] = nums[len(nums) // 2]
+        elif sect == 6 and len(nums) == 5:
+            rows[sect, name, "lost ticks"] = nums[2]
         elif sect == 4 and len(nums) >= 9:
             for i, phase in enumerate(("get", "select", "cmd", "wait", "data", "end", "total")):
                 rows[sect, name, phase + " us"] = nums[i]

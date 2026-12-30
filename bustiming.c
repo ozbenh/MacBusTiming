@@ -28,7 +28,7 @@
 void out(const char *format, ...);
 void SETimingSections(void);
 
-#define VERSION "7.1"
+#define VERSION "7.2"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108

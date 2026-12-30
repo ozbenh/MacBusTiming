@@ -116,3 +116,60 @@ st_fnv:
 	bne.s	2b
 	movem.l	(%sp)+,%d2-%d4
 	rts
+
+| void st_t1restart(struct t1_args *args)
+|
+| The restart of VIA timer 1 as The Surgeon's check does it, with timer 2 as
+| the reference: timer 2 started at $FFFF, then n x (restart timer 1, spin,
+| read timer 1 high then low into the buffer), then timer 2 read high, low,
+| high. Interrupts masked, timer 1's latch low already $FF.
+
+	.globl	st_t1restart
+st_t1restart:
+	move.l	4(%sp),%a0
+	movem.l	%d2-%d6/%a2-%a3,-(%sp)
+	move.l	(%a0),%a1
+	move.l	4(%a0),%a3
+	move.w	8(%a0),%d4
+	move.w	10(%a0),%d5
+	move.b	#-1,0x1000(%a1)
+	move.b	#-1,0x1200(%a1)
+1:	move.b	#-1,0x0A00(%a1)
+	move.w	%d5,%d0
+2:	dbf	%d0,2b
+	move.b	0x0A00(%a1),(%a3)+
+	move.b	0x0800(%a1),(%a3)+
+	dbf	%d4,1b
+	move.b	0x1200(%a1),%d2
+	move.b	0x1000(%a1),%d3
+	move.b	0x1200(%a1),%d6
+	move.b	%d2,12(%a0)
+	move.b	%d3,13(%a0)
+	move.b	%d6,14(%a0)
+	movem.l	(%sp)+,%d2-%d6/%a2-%a3
+	rts
+
+| void st_t1read(struct t1_args *args)
+|
+| n x (restart timer 1, read its low byte; restart, nop, read; restart, 2 nops,
+| read), the three low bytes into the buffer
+
+	.globl	st_t1read
+st_t1read:
+	move.l	4(%sp),%a0
+	movem.l	%d4/%a3,-(%sp)
+	move.l	(%a0),%a1
+	move.l	4(%a0),%a3
+	move.w	8(%a0),%d4
+1:	move.b	#-1,0x0A00(%a1)
+	move.b	0x0800(%a1),(%a3)+
+	move.b	#-1,0x0A00(%a1)
+	nop
+	move.b	0x0800(%a1),(%a3)+
+	move.b	#-1,0x0A00(%a1)
+	nop
+	nop
+	move.b	0x0800(%a1),(%a3)+
+	dbf	%d4,1b
+	movem.l	(%sp)+,%d4/%a3
+	rts
