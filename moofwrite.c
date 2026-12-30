@@ -322,8 +322,9 @@ static Boolean	FindDrive(void);
 static short	DiskInPlace(short drive);
 static Boolean	WaitForDisk(void);
 static Boolean	IsMounted(short drive);
+static void		EjectMounted(void);
 static Boolean	Confirm(void);
-static void		EjectDisk(void);
+static void		EjectDisk(short drive);
 static unsigned short	ReadTimer2(void);
 static unsigned long	Elapse(unsigned long expected);
 static void		BorrowTimer(void);
@@ -1751,6 +1752,7 @@ static Boolean WaitForDisk(void)
 		Say("No floppy disk drive. Nothing was written.\n");
 		return false;
 	}
+	EjectMounted();
 	ScreenText("Put the disk to write in a drive: it won't be mounted, and needn't be\n");
 	ScreenText("formatted. A key or a click quits.\n");
 	FlushEvents(keyDownMask | autoKeyMask | mDownMask, 0);
@@ -1813,6 +1815,67 @@ static Boolean IsMounted(short drive)
 	return false;
 }
 
+// Ejects the floppy disks that are mounted, which MOOFWrite can't write, so
+// that the disk to write can be put back in: each volume is flushed and
+// unmounted first. A volume with open files, such as the startup disk or the
+// one holding the image, can't be unmounted (fBsyErr) and stays.
+static void EjectMounted(void)
+{
+	HParamBlockRec	pb;
+	short			drives[kMaxDrives];
+	Str32			names[kMaxDrives];
+	short			count = 0;
+	short			index;
+	short			k;
+
+	for (index = 1; index < 100 && count < kMaxDrives; index++)
+	{
+		char	*p = (char *)&pb;
+		short	i;
+
+		for (i = 0; i < (short)sizeof(pb); i++)
+		{
+			p[i] = 0;
+		}
+		pb.volumeParam.ioNamePtr = names[count];
+		pb.volumeParam.ioVolIndex = index;
+		if (PBHGetVInfoSync(&pb) != noErr)
+		{
+			break;
+		}
+		if (pb.volumeParam.ioVDRefNum == kSonyRefNum && pb.volumeParam.ioVDrvInfo != 0)
+		{
+			drives[count] = pb.volumeParam.ioVDrvInfo;
+			count++;
+		}
+	}
+	// By drive number, which the File Manager takes for the volume on it
+	// (Inside Macintosh II-89)
+	for (k = 0; k < count; k++)
+	{
+		ParamBlockRec	v;
+		char			*p = (char *)&v;
+		short			i;
+
+		for (i = 0; i < (short)sizeof(v); i++)
+		{
+			p[i] = 0;
+		}
+		v.volumeParam.ioVRefNum = drives[k];
+		(void)PBFlushVolSync(&v);
+		v.volumeParam.ioVRefNum = drives[k];
+		Say("\"");
+		SayText(names[k]);
+		if (PBUnmountVol(&v) != noErr)
+		{
+			Say("\" is in use: it can't be written.\n");
+			continue;
+		}
+		EjectDisk(drives[k]);
+		Say("\" was mounted: ejected. Put it back in to write it.\n");
+	}
+}
+
 // The alert: Cancel is item 1, the default
 static Boolean Confirm(void)
 {
@@ -1828,7 +1891,7 @@ static Boolean Confirm(void)
 }
 
 // Ejects the disk of the drive, given by its drive number
-static void EjectDisk(void)
+static void EjectDisk(short drive)
 {
 	ParamBlockRec	pb;
 	char			*p = (char *)&pb;
@@ -1838,7 +1901,7 @@ static void EjectDisk(void)
 	{
 		p[i] = 0;
 	}
-	pb.volumeParam.ioVRefNum = gDrive;
+	pb.volumeParam.ioVRefNum = drive;
 	(void)PBEject(&pb);
 }
 
@@ -3149,7 +3212,7 @@ int main(void)
 	if (!Confirm())
 	{
 		Say("Cancelled: nothing was written. Ejecting the disk.\n");
-		EjectDisk();
+		EjectDisk(gDrive);
 		goto done;
 	}
 	Say(FindSonyTask() ? "The Disk Driver's VBL task is held off while writing.\n"
@@ -3179,7 +3242,7 @@ int main(void)
 	Say(", in ");
 	SayDecimal(Now() - start);
 	Say(" s. Ejecting the disk.\n");
-	EjectDisk();
+	EjectDisk(gDrive);
 	if (written == kTracks * gSides)
 	{
 		Say("Lock the disk before you insert it again: it mounts as the image's volume.\n");

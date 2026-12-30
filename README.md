@@ -177,20 +177,22 @@ isn't standard (not the zone's sector count, a sector that doesn't decode, or a 
 listed, and written as it is.
 
 The disk to write is one that isn't mounted, in any floppy disk drive: MOOFWrite waits for it after
-checking the image, so it is put in while MOOFWrite runs (a key or a click quits instead). Such a disk
-isn't mounted, because the system mounts a disk only when an application's GetNextEvent returns its
-disk-inserted event (Inside Macintosh II-86), and neither MOOFWrite nor its alert asks for one. So the
-disk needn't be formatted, nor readable at all: a blank disk, a disk formatted for a PC, or a disk
-left half written works. The drive is internal, external, or on an SE the upper internal drive. The
-Disk Driver's drive information (Control csCode 23, Inside Macintosh V-470) says whether a drive is
-external or a second internal one; the Plus's driver has no csCode 23, and there drive 1 is the
-internal drive and drive 2 the external one. The external drive is IWM drive 2. The internal drives
-are IWM drive 1; on an SE, VIA PA4 chooses between them: high for the lower drive, low for the upper
-one (Guide to the Macintosh Family Hardware, 2nd ed., table 4-3 and the SE floppy interface). A second
-internal drive on another model, or a SCSI drive, is refused. Side 1 is the head chosen with VIA PA5
-(SEL) high. The drive must be an 800K drive or a SuperDrive, which keep their own speed in each zone;
-a 400K drive, whose speed the Mac sets, is refused (its /SINGLE SIDE sense register, SEL=0 CA2=1 CA1=1
-CA0=0, reads 0).
+checking the image, so it is put in while MOOFWrite runs (a key or a click quits instead). A floppy
+that is mounted when the wait starts is flushed, unmounted and ejected, to be put back in; one that
+can't be unmounted (files open, such as the startup disk or the one holding the image) stays, and is
+never written. Such a disk isn't mounted, because the system mounts a disk only when an application's
+GetNextEvent returns its disk-inserted event (Inside Macintosh II-86), and neither MOOFWrite nor its
+alert asks for one. So the disk needn't be formatted, nor readable at all: a blank disk, a disk
+formatted for a PC, or a disk left half written works. The drive is internal, external, or on an SE
+the upper internal drive. The Disk Driver's drive information (Control csCode 23, Inside Macintosh
+V-470) says whether a drive is external or a second internal one; the Plus's driver has no csCode 23,
+and there drive 1 is the internal drive and drive 2 the external one. The external drive is IWM drive
+2. The internal drives are IWM drive 1; on an SE, VIA PA4 chooses between them: high for the lower
+drive, low for the upper one (Guide to the Macintosh Family Hardware, 2nd ed., table 4-3 and the SE
+floppy interface). A second internal drive on another model, or a SCSI drive, is refused. Side 1 is
+the head chosen with VIA PA5 (SEL) high. The drive must be an 800K drive or a SuperDrive, which keep
+their own speed in each zone; a 400K drive, whose speed the Mac sets, is refused (its /SINGLE SIDE
+sense register, SEL=0 CA2=1 CA1=1 CA0=0, reads 0).
 
 It drives the IWM and the drive itself, from the IWM specification rev 19, the 800K drive ERS
 (699-0321, 669-0452-A) and Inside Macintosh III; it doesn't call the Sony driver. For each track, with
