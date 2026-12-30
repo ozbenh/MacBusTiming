@@ -10,12 +10,13 @@ fills (68030 and 68040), reads that alternate between two places in the
 RAM or in the screen, and how much the RAM refresh slows reads.
 
 On the Macintosh Plus, SE and Classic it then runs the sections of
-SETiming v2 (v4 here), which it replaces: 68000 instructions with the video taking
+SETiming v2 (v5 here), which it replaces: 68000 instructions with the video taking
 its share of the RAM, accesses with fillers, common system calls, each
 phase of a SCSI command, and the File Manager. They write a scratch file,
 "SETiming Scratch", next to the application and delete it at the end.
-A last section restarts each VIA timer as the copy protection of The
-Surgeon does, and measures the time each restart loses.
+The last sections check the VIA timers: the time lost when a timer is
+restarted as the copy protection of The Surgeon does it, how a timer runs
+out cycle by cycle, and the rules of their interrupt flags.
 `se_compare.py` puts these sections of two results files side by side.
 
 The results help the [Snow](https://github.com/twvd/snow) emulator get the

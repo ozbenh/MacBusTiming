@@ -33,7 +33,7 @@
 #include <Events.h>
 #include <Traps.h>
 
-#define VERSION "4"
+#define VERSION "5"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -148,6 +148,7 @@ _Static_assert(offsetof(struct restart_args, ref) == 16, "restart_args layout");
 
 extern void st_restart(struct restart_args *args);
 extern void st_readback(struct restart_args *args);
+extern void st_runout(struct restart_args *args);
 
 static volatile uint8_t *via;
 static uint8_t viaIER;
@@ -1572,6 +1573,226 @@ static void MeasureTimerRestarts(void)
 	via[VIA_T1LH] = latchHi;
 }
 
+/*
+ * How a timer runs out, cycle by cycle: loaded with a small count N, then
+ * two reads back to back. The reads fall on the same VIA cycles after the
+ * load each time, so each N moves the run-out by one cycle against them.
+ * First both reads are the counter low, then the first is the IFR, with
+ * the timer's interrupt enabled (the CPU's masked): bit 7 is the IRQ output.
+ */
+enum { RO_MAX_N = 6, RO_READS = 16 };
+
+static void PrintPairs(const char *name, const uint8_t *buf, int n)
+{
+	uint16_t pairs[RO_READS];
+	int counts[RO_READS], kinds = 0;
+
+	for (int i = 0; i < n; i++)
+	{
+		uint16_t p = ((uint16_t)buf[2 * i] << 8) | buf[2 * i + 1];
+		int k = 0;
+		while (k < kinds && pairs[k] != p)
+		{
+			k++;
+		}
+		if (k == kinds)
+		{
+			pairs[kinds] = p;
+			counts[kinds++] = 0;
+		}
+		counts[k]++;
+	}
+	out("%-20s", name);
+	for (int k = 0; k < kinds; k++)
+	{
+		out(" $%02X $%02X x%d", pairs[k] >> 8, pairs[k] & 0xFF, counts[k]);
+	}
+	out("\n");
+}
+
+static void MeasureRunOut(int timer)
+{
+	const uint8_t irq = timer == 1 ? VIA_IRQ_T1 : VIA_IRQ_T2;
+	struct restart_args a = {TimerBase(timer), ioBuf, RO_READS - 1, 0, 0, 0, 0, 0, via};
+
+	for (int n = 0; n <= RO_MAX_N; n++)
+	{
+		for (int ifr = 0; ifr < 2; ifr++)
+		{
+			a.spin = n;
+			a.hi1 = ifr;
+			uint16_t sr = DisableIRQ();
+			if (timer == 2)
+			{
+				BorrowTimer();
+			}
+			via[VIA_IER] = 0x80 | irq;
+			st_runout(&a);
+			via[VIA_IER] = irq;
+			via[VIA_IFR] = irq;
+			if (timer == 2)
+			{
+				windowUsed = RO_READS * 8;
+				ReturnTimer();
+			}
+			RestoreIRQ(sr);
+
+			char name[24];
+			sprintf(name, "T%d N=%d %s", timer, n, ifr ? "IFR, low" : "low, low");
+			PrintPairs(name, ioBuf, RO_READS);
+		}
+	}
+}
+
+static void MeasureRunOuts(void)
+{
+	out("\n7. VIA timers loaded with a small count N, then two reads back to back:\n"
+		"the counter low twice, or the IFR then the counter low; the timer's\n"
+		"interrupt enabled, so IFR bit 7 is the IRQ output. Pairs read, x times\n");
+	if (!Timer1Free())
+	{
+		out("Timer 1 in use: skipped\n");
+		return;
+	}
+	uint8_t acr = via[VIA_ACR], latchLo = via[VIA_T1LL], latchHi = via[VIA_T1LH];
+	via[VIA_ACR] = acr & ~0xE0;
+	MeasureRunOut(1);
+	MeasureRunOut(2);
+	via[VIA_ACR] = acr;
+	via[VIA_T1LL] = latchLo;
+	via[VIA_T1LH] = latchHi;
+}
+
+/*
+ * The rules of the interrupt flags, each against the data sheet (R6522,
+ * timers and IFR): interrupts masked, the timers' interrupts enabled so
+ * that IFR bit 7 shows the IRQ output, timer 1 in one-shot mode unless said.
+ */
+/* sheet: the data sheet's value, or -1 where it says nothing */
+static void FlagRow(const char *name, uint8_t got, int sheet)
+{
+	if (sheet < 0)
+	{
+		out("%-44s $%02X    -\n", name, got);
+		return;
+	}
+	out("%-44s $%02X  $%02X%s\n", name, got, sheet, got == sheet ? "" : "  <--");
+}
+
+static uint8_t Ifr(void)
+{
+	return via[VIA_IFR] & (0x80 | VIA_IRQ_T1 | VIA_IRQ_T2);
+}
+
+static void MeasureFlags(void)
+{
+	out("\n8. VIA timer flags, IFR read (timer bits and bit 7), against the data sheet\n"
+		"                                             read  sheet\n");
+	if (!Timer1Free())
+	{
+		out("Timer 1 in use: skipped\n");
+		return;
+	}
+	uint8_t acr = via[VIA_ACR], latchLo = via[VIA_T1LL], latchHi = via[VIA_T1LH];
+	uint16_t sr = DisableIRQ();
+	BorrowTimer();
+	via[VIA_IFR] = VIA_IRQ_T1 | VIA_IRQ_T2;
+	via[VIA_IER] = 0x80 | VIA_IRQ_T1;
+	via[VIA_ACR] = acr & ~0xE0;
+
+	/* Timer 1, one-shot */
+	via[VIA_T1CL] = 8;
+	via[VIA_T1CH] = 0;
+	uint8_t r1 = Ifr();
+	st_spin(50);
+	uint8_t r2 = Ifr();
+	(void)via[VIA_T1CH];
+	uint8_t r3 = Ifr();
+	(void)via[VIA_T1CL];
+	uint8_t r4 = Ifr();
+	st_spin(100);
+	uint8_t r5 = Ifr();
+	via[VIA_T1CH] = 0;
+	st_spin(50);
+	via[VIA_T1LH] = 0;
+	uint8_t r6 = Ifr();
+	via[VIA_T1CH] = 0;
+	st_spin(50);
+	via[VIA_IFR] = VIA_IRQ_T1;
+	uint8_t r7 = Ifr();
+	via[VIA_IER] = VIA_IRQ_T1;
+	via[VIA_T1CH] = 0;
+	st_spin(50);
+	uint8_t r8 = Ifr();
+	via[VIA_IER] = 0x80 | VIA_IRQ_T1;
+	uint8_t r9 = Ifr();
+	via[VIA_IFR] = VIA_IRQ_T1;
+
+	/* Timer 1, free-running */
+	via[VIA_ACR] = (acr & ~0xE0) | 0x40;
+	via[VIA_T1CH] = 0;
+	st_spin(50);
+	(void)via[VIA_T1CL];
+	uint8_t f1 = Ifr();
+	st_spin(50);
+	uint8_t f2 = Ifr();
+	via[VIA_ACR] = acr & ~0xE0;
+	via[VIA_IFR] = VIA_IRQ_T1;
+
+	/* A write to T1C-L sets the latch only */
+	via[VIA_T1CL] = 0xFF;
+	via[VIA_T1CH] = 0xFF;
+	via[VIA_T1CL] = 0x00;
+	uint8_t c1 = via[VIA_T1CH];
+	via[VIA_IER] = VIA_IRQ_T1;
+
+	/* Timer 2 */
+	via[VIA_IER] = 0x80 | VIA_IRQ_T2;
+	via[VIA_T2CL] = 8;
+	via[VIA_T2CH] = 0;
+	uint8_t t1 = Ifr();
+	st_spin(50);
+	uint8_t t2 = Ifr();
+	(void)via[VIA_T2CH];
+	uint8_t t3 = Ifr();
+	(void)via[VIA_T2CL];
+	uint8_t t4 = Ifr();
+	st_spin(100);
+	uint8_t t5 = Ifr();
+	via[VIA_T2CH] = 0;
+	st_spin(50);
+	via[VIA_T2CH] = 0;
+	uint8_t t6 = Ifr();
+	via[VIA_IER] = VIA_IRQ_T2;
+	via[VIA_IFR] = VIA_IRQ_T2;
+
+	windowUsed = 1000;
+	via[VIA_ACR] = acr;
+	via[VIA_T1LL] = latchLo;
+	via[VIA_T1LH] = latchHi;
+	ReturnTimer();
+	RestoreIRQ(sr);
+
+	FlagRow("T1 loaded with 8, at once", r1, 0x00);
+	FlagRow("T1 run out", r2, 0xC0);
+	FlagRow("T1 then T1C-H read", r3, 0xC0);
+	FlagRow("T1 then T1C-L read", r4, 0x00);
+	FlagRow("T1 one-shot, 100 cycles later", r5, 0x00);
+	FlagRow("T1 run out, then T1L-H written", r6, -1);
+	FlagRow("T1 run out, then IFR written", r7, 0x00);
+	FlagRow("T1 run out, its interrupt disabled", r8, 0x40);
+	FlagRow("T1 then its interrupt enabled", r9, 0xC0);
+	FlagRow("T1 free-running, run out, T1C-L read", f1, 0x00);
+	FlagRow("T1 free-running, 50 cycles later", f2, 0xC0);
+	FlagRow("T1C-H after $FFFF loaded, then T1C-L written", c1, 0xFF);
+	FlagRow("T2 loaded with 8, at once", t1, 0x00);
+	FlagRow("T2 run out", t2, 0xA0);
+	FlagRow("T2 then T2C-H read", t3, 0xA0);
+	FlagRow("T2 then T2C-L read", t4, 0x00);
+	FlagRow("T2 100 cycles later", t5, 0x00);
+	FlagRow("T2 run out, then T2C-H written", t6, 0x00);
+}
+
 void SETimingSections(void)
 {
 	printf("\nSETiming v%s sections, about a minute more.\n\n", VERSION);
@@ -1664,6 +1885,8 @@ void SETimingSections(void)
 		timer1Started = false;
 	}
 	MeasureTimerRestarts();
+	MeasureRunOuts();
+	MeasureFlags();
 
 	out("\nTimer overhead %u, stamp %lu ticks, missed VBLs %lu, bus errors %lu, disturbed %lu, %lu s\n", t0,
 			(unsigned long)stampCost, (unsigned long)vblMisses, (unsigned long)faults,

@@ -179,3 +179,35 @@ st_readback:
 	dbf	%d4,1b
 	movem.l	(%sp)+,%d4/%a3
 	rts
+
+| void st_runout(struct restart_args *args)
+|
+| n x (latch low = N, load the timer by writing 0 to its high counter, read
+| the first register, read the counter low), the two bytes into the buffer.
+| a1 as for st_restart; the first register is the counter low, or with
+| args->hi1 set, the IFR (a2 = the VIA). Interrupts masked.
+
+	.globl	st_runout
+st_runout:
+	move.l	4(%sp),%a0
+	movem.l	%d4-%d5/%a2-%a3,-(%sp)
+	move.l	(%a0),%a1
+	move.l	4(%a0),%a3
+	move.w	8(%a0),%d4
+	move.w	10(%a0),%d5
+	move.l	16(%a0),%a2
+	tst.b	12(%a0)
+	bne.s	2f
+1:	move.b	%d5,0x0800(%a1)
+	move.b	#0,0x0A00(%a1)
+	move.b	0x0800(%a1),(%a3)+
+	move.b	0x0800(%a1),(%a3)+
+	dbf	%d4,1b
+	bra.s	3f
+2:	move.b	%d5,0x0800(%a1)
+	move.b	#0,0x0A00(%a1)
+	move.b	0x1A00(%a2),(%a3)+
+	move.b	0x0800(%a1),(%a3)+
+	dbf	%d4,2b
+3:	movem.l	(%sp)+,%d4-%d5/%a2-%a3
+	rts
