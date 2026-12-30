@@ -166,46 +166,69 @@ accesses read (`-` if nothing) and the 8 bytes read after. A run takes about 9 m
 
 ## MOOFWrite
 
-`MOOFWrite.bin`, for the Plus, SE, SE FDHD and Classic: writes the tracks of `IWMCheck3.moof` bit for
-bit onto a real floppy in the internal drive, so that IWMCheck v3 can run on a Sony drive instead of a
-floppy emulator. The image is single-sided: only side 0 is written. It needs an 800K drive or a
-SuperDrive, which keep their own speed in each zone; a 400K drive, whose speed the Mac sets, is
-refused (its /SINGLE SIDE sense register, SEL=0 CA2=1 CA1=1 CA0=0, reads 0).
+`MOOFWrite.bin`, for the Plus, SE, SE FDHD and Classic: writes the tracks of a MOOF image bit for bit
+onto a real floppy, so that IWMCheck v3, or a copy-protected title, runs from a Sony drive instead of a
+floppy emulator. It writes bitstream images of 400K (one side) and 800K (two sides) GCR disks with 2 us
+cells; it refuses MFM images, flux tracks and missing tracks. The image is picked in the standard file
+dialog (all file types are shown), which opens in the program's folder, where `IWMCheck3.moof` usually
+is. The image is checked first: header, CRC (if not 0), INFO, TMAP and TRKS, and each track's sectors.
+A track that isn't standard (not the zone's sector count, a sector that doesn't decode, or a sector
+twice) is listed, and written as it is.
+
+The drive is the one that holds "Scratch": internal, external, or on an SE the upper internal drive.
+The Disk Driver's drive information (Control csCode 23, Inside Macintosh V-470) says whether a drive
+is external or a second internal one; the Plus's driver has no csCode 23, and there drive 1 is the
+internal drive and drive 2 the external one. The external drive is IWM drive 2. The internal drives
+are IWM drive 1; on an SE, VIA PA4 chooses between them: high for the lower drive, low for the upper
+one (Guide to the Macintosh Family Hardware, 2nd ed., table 4-3 and the SE floppy interface). A second
+internal drive on another model, or a SCSI drive, is refused. Side 1 is the head chosen with VIA PA5
+(SEL) high. The drive must be an 800K drive or a SuperDrive, which keep their own speed in each zone; a
+400K drive, whose speed the Mac sets, is refused (its /SINGLE SIDE sense register, SEL=0 CA2=1 CA1=1
+CA0=0, reads 0).
 
 It drives the IWM and the drive itself, from the IWM specification rev 19, the 800K drive ERS
 (699-0321, 669-0452-A) and Inside Macintosh III; it doesn't call the Sony driver. For each track, with
-interrupts masked: it enables the internal drive, turns the motor on if it is off and waits for
-/READY, recalibrates to track 0 the first time (step out until /TK0) and steps in one track at a
-time, reads an address field to check the track, and times a turn with VIA timer 2 (two passes of an
-address field). It then writes the MOOF track in one go through the IWM write state (Q7H with the
-first byte, then each byte when the handshake register says the buffer is empty; an underrun stops
-it), starting in the track's largest sync gap, and reads the track back for a turn and a sector to
-compare each sector's address and data field nibbles with the image's.
+interrupts masked: it enables the drive, turns the motor on if it is off and waits for /READY,
+recalibrates to track 0 the first time (step out until /TK0) and steps in one track at a time, reads
+an address field to check the track, and times a turn with VIA timer 2 (two passes of an address
+field; side 1 uses side 0's turn). It then writes the track in one go through the IWM write state
+(Q7H with the first byte, then each byte when the handshake register says the buffer is empty; an
+underrun stops it), and reads the track back for a turn to compare each sector's address and data
+field nibbles with the image's.
 
-A turn of a real drive holds turn time / 2 us cells, not the MOOF track's bit count. The sectors are
-written as they are; when the two differ by more than 40 bits, 10-bit sync groups are added to or
-taken out of the gaps between sectors, in turn. The write always ends 48 bits past its start, over
-the first bits again, so the largest gap takes what is left (under 40 bits). Track 42 (the v2
-Illusions pattern) is 65200 bits, about 3000 more than a turn of zone 2 at nominal speed holds, even
-with the gaps cut: one of its sectors is overwritten, and the log says which. The others fit with a
-drive within about 2 % of nominal speed.
+A turn of a real drive holds turn time / 2 us cells, not the MOOF track's bit count. Copy protections
+live in the bits around and between sectors (unusual nibbles, long zero runs, odd sync), so only
+standard sync is changed: sync areas are runs of FF nibbles each followed by 0 or 2 zero bits (on a
+disk written by a Mac, 10-bit groups 1111111100, 4 at a time, and 8-bit FFs), at least 96 bits long.
+The write starts at a 10-bit group of the longest area, 160 bits before its end, so that the splice,
+where the end of the write meets its start, falls in sync. When the turn is shorter than the track by
+more than 16 bits, whole 10-bit groups are taken out of the areas, one at a time from the area that is
+longest then, none of which gets shorter than 160 bits; nothing else is changed. When the turn is
+longer, the end of the write carries sync groups past the start. A track without enough sync to take
+out is written whole, and its end runs over the bits after the start's sync; the log says how many.
+Every other bit, zero runs and odd patterns included, is written as in the image. Track 42 of
+`IWMCheck3.moof` (the v2 Illusions pattern) is 65200 bits, about 1650 more than a turn of zone 2 at
+nominal speed: 131 groups come out and the end runs about 230 bits over the next sector, whose address
+field is lost. The other tracks fit with a drive within about 2 % of nominal speed.
 
-Safety: it writes only if the floppy in the internal drive (on an SE, the lower one) is a mounted
-volume named exactly "Scratch", not locked, and no other floppy is in a drive; then it asks, with
-Cancel as the default button. It flushes and unmounts "Scratch", and before each track checks the
-drive's sense registers: drive connected, disk in, double-sided drive, not write-protected. It never
-writes the IWM mode register: it reads the mode in the status register and stops unless it is
-asynchronous with a drive enabled. Bus errors are caught; after each track it puts back VIA PA4 (SE
-drive select) and PA5 (SEL), the IWM's read state and VIA timer 2. At the end it steps the head back to
-track 0, turns the motor off, disables the drive and ejects the disk.
+Safety: it writes only if exactly one floppy is in a drive, and it is a mounted volume named exactly
+"Scratch", not locked; then it asks, naming the disk, the drive and the image, with Cancel as the
+default button. It flushes and unmounts "Scratch", and before each track checks the drive's sense
+registers: drive connected, disk in, double-sided drive, not write-protected. It never writes the IWM
+mode register: it reads the mode in the status register and stops unless it is asynchronous with a
+drive enabled. Bus errors are caught; after each track it puts back VIA PA4 (SE drive select) and PA5
+(SEL), the IWM's read state and VIA timer 2. At the end it steps the head back to track 0, turns the
+motor off, disables the drive and ejects the disk.
 
-Each run writes "MOOFWrite Log N" next to it: one line per track (the turn in VIA clocks and cells,
-gap groups added or removed, bytes written and their time, sectors read back the same). The image is
-`IWMCheck3.moof` next to the program, or one picked in a dialog. It takes about 45 s to check the image
-and 100 s to write the disk on an SE (110 s on a Plus).
+Each run writes "MOOFWrite Log N" next to it, one line per track: the bits in the image, the turn in
+VIA clocks and cells, where the write starts and the length of that sync area, the sync groups taken
+out and where (bit positions in the image), the bits the end runs over, bytes written and their time,
+and the sectors read back the same. Checking the image takes about 45 s; writing takes about 100 s
+for one side on an SE and 4 minutes for two sides (a little more on a Plus).
 
 In Snow, a track keeps its length in bits and a bit takes 16 or 16.5 (17 on the Plus) CPU clocks by
 zone, while the IWM writes 16-clock cells: a file named "MOOFWrite Snow" next to the program makes it
-take the cells of a turn from the timing of the data fields instead. With a Scratch disk whose tracks
-have the image's lengths, all 80 tracks come out the same bits as the image (rotated) on the Plus, SE,
-SE FDHD and Classic, and IWMCheck v3 gives the same sections on the written disk as on the image.
+take the cells of a turn from the timing of the data fields instead. Tested in Snow with IWMCheck3.moof
+in each drive of the SE and SE FDHD and the external drive of the Plus and Classic, and with
+MacRacquetball (800K) and The Surgeon (400K) on Scratch disks 2 % shorter and longer than the images:
+every sector reads back bit for bit, and outside sync every track has the image's bits.

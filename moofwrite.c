@@ -42,14 +42,16 @@
 #include <TextUtils.h>
 #include <Windows.h>
 
-#define kVersion "1"
+#define kVersion "2"
 
 enum
 {
 	kLMVIA = 0x1D4,
 	kLMIWM = 0x1E0,
 	kLMROMBase = 0x2AE,
-	kLMDrvQHead = 0x30A
+	kLMDrvQHead = 0x30A,
+	kLMSFSaveDisk = 0x214,
+	kLMCurDirStore = 0x398
 };
 
 // IWM state lines, from its base (Inside Macintosh III-34)
@@ -66,6 +68,7 @@ enum
 	kMotorOff = 0x1000,
 	kMotorOn = 0x1200,
 	kIntDrive = 0x1400,
+	kExtDrive = 0x1600,
 	kQ6L = 0x1800,
 	kQ6H = 0x1A00,
 	kQ7L = 0x1C00
@@ -90,6 +93,7 @@ enum
 	kRegStep = 0x1,
 	kRegMotorOn = 0x2,
 	kRegReadHead0 = 0x4,
+	kRegReadHead1 = 0xC,
 	kRegSingleSide = 0x6,
 	kRegDriveIn = 0x7,
 	kRegDiskIn = 0x8,
@@ -110,7 +114,7 @@ enum
 {
 	kSonyRefNum = -5,
 	kDriveStatus = 8,
-	kInternalDrive = 1,
+	kDriveInfo = 23,
 	kTracks = 80,
 	kMaxSectors = 12,
 	kDataNibbles = 709,
@@ -118,12 +122,14 @@ enum
 	kWrapBits = 8192,
 	kMaxTrackBits = 80000,
 	kOverlapBits = 48,
-	kExactWindow = 40,
+	kNoEditBits = 16,
 	kGroupBits = 10,
 	kKeepBefore = 16,
 	kKeepAfter = 24,
-	kResyncBits = 64,
-	kSpliceGapMin = 200
+	kMaxAreas = 32,
+	kMinArea = 96,
+	kAreaKeep = 160,
+	kStartRoom = 160
 };
 
 // VIA timer 2 clocks (783360 Hz)
@@ -184,16 +190,21 @@ typedef struct TrackEntry
 	long	bits;
 } TrackEntry;
 
-// The sectors of a MOOF track, by bit: the address mark's D5, the data mark's
-// D5, and the bit after the data field's DE AA (modulo the track's length)
+// The sectors of a MOOF track that could be read, by bit: the address mark's
+// D5, the data mark's D5, and the bit after the data field's DE AA (modulo the
+// track's length); and its sync areas between sectors, by first bit and length
 typedef struct TrackPlan
 {
 	long	bits;
 	short	sectors;
+	Boolean	standard;
 	short	number[kMaxSectors];
 	long	start[kMaxSectors];
 	long	dataMark[kMaxSectors];
 	long	end[kMaxSectors];
+	short	areas;
+	long	areaStart[kMaxAreas];
+	long	areaLength[kMaxAreas];
 } TrackPlan;
 
 // What was done on a track
@@ -204,10 +215,13 @@ typedef struct TrackReport
 	long	timeCells;
 	long	dataCells;
 	long	cells;
-	long	added;
+	long	removed;
+	long	start;
+	long	startArea;
+	short	edits;
 	long	tail;
 	long	spill;
-	short	lostSector;
+	long	overrun;
 	long	bytes;
 	long	written;
 	long	writeVia;
@@ -261,14 +275,18 @@ static long		NextNibble(const unsigned char *bits, long pos, long limit, unsigne
 static void		FrameNibbles(const unsigned char *bits, long pos, short count, unsigned char *out);
 static void		PutBit(BitWriter *w, short bit);
 static void		PutBits(BitWriter *w, const unsigned char *src, long from, long count);
-static Boolean	LoadTrack(short track);
+static Boolean	LoadTrack(short index);
 static short	SectorsOnTrack(short track);
-static Boolean	ParseSector(short track, long *pos, long limit, long mark, TrackPlan *plan);
-static Boolean	ParseTrack(short track, TrackPlan *plan);
+static short	SideValue(short index);
+static Boolean	ParseSector(short index, long *pos, long limit, long mark, TrackPlan *plan);
+static void		AddArea(TrackPlan *plan, long from, long end);
+static void		ParseTrack(short index, TrackPlan *plan);
 static Boolean	IsGroupAt(long pos);
 static short	CountGroups(long from, long length);
-static void		CopyGap(BitWriter *w, long from, long length, short insert, short remove);
+static void		CopyGap(BitWriter *w, long from, long length, short remove);
+static void		CopyTrackBits(BitWriter *w, long from, long count);
 static Boolean	BuildStream(void);
+static Boolean	FindDrive(void);
 static Boolean	FindTarget(void);
 static Boolean	Confirm(void);
 static Boolean	Unmount(void);
@@ -346,12 +364,17 @@ static Str255			gMoofName;
 static short			gMoofVRef;
 static long				gMoofSize;
 static unsigned long	gMoofCrc;
-static TrackEntry		gEntries[kTracks];
+static TrackEntry		gEntries[kTracks * 2];
+static short			gSides;
 static TrackPlan		*gPlans;
 static long				gLargestBits;
 
 // The target
 static short			gScratchVRef;
+static short			gDrive;
+static short			gSelect;
+static short			gDriveSel;
+static const unsigned char	*gDriveName;
 static Boolean			gTwoSided;
 
 // Buffers
@@ -363,6 +386,13 @@ static long				gNibbleCount;
 
 // The track at work
 static short			gTrack;
+static short			gSide;
+static long				gTurnVia;
+static long				gTimeCells;
+static long				gDataCells;
+static long				gCells;
+static long				gEditAt[kMaxAreas];
+static short			gEditGroups[kMaxAreas];
 static TrackPlan		*gPlan;
 static TrackReport		gReport;
 static short			gHead;
@@ -709,21 +739,34 @@ static Boolean ReadAt(long offset, long count, void *buffer)
 	return FSRead(gMoofRef, &got, buffer) == noErr && got == count;
 }
 
-// "IWMCheck3.moof" next to the program, or one the user picks
+// The MOOF file the user picks
 static Boolean OpenMoof(void)
 {
-	static const unsigned char	kDefault[] = "\pIWMCheck3.moof";
-	SFReply						reply;
-	Point						where;
+	WDPBRec		wd;
+	SFReply		reply;
+	Point		where;
+	short		vRef;
+	char		*p = (char *)&wd;
+	short		i;
 
-	BlockMoveData(kDefault, gMoofName, kDefault[0] + 1);
-	gMoofVRef = 0;
-	if (FSOpen(gMoofName, 0, &gMoofRef) == noErr)
+	// The dialog opens in the program's folder, the default one at launch
+	// (SFSaveDisk and CurDirStore, Inside Macintosh IV-72)
+	for (i = 0; i < (short)sizeof(wd); i++)
 	{
-		return true;
+		p[i] = 0;
+	}
+	if (GetVol(NULL, &vRef) == noErr)
+	{
+		wd.ioVRefNum = vRef;
+		if (PBGetWDInfoSync(&wd) == noErr)
+		{
+			*(short *)kLMSFSaveDisk = -wd.ioWDVRefNum;
+			*(long *)kLMCurDirStore = wd.ioWDDirID;
+		}
 	}
 	where.h = 80;
 	where.v = 80;
+	InitCursor();
 	SFGetFile(where, (ConstStringPtr)"\pThe MOOF to write", NULL, -1, NULL, NULL, &reply);
 	DrawScreen();
 	if (!reply.good)
@@ -773,7 +816,8 @@ static Boolean CheckCrc(void)
 		}
 		offset += count;
 	}
-	if ((crc ^ 0xFFFFFFFFUL) != gMoofCrc)
+	// A CRC of 0 means that the file has none
+	if (gMoofCrc != 0 && (crc ^ 0xFFFFFFFFUL) != gMoofCrc)
 	{
 		Say("The MOOF file's checksum is wrong: a bad copy?\n");
 		return false;
@@ -781,7 +825,8 @@ static Boolean CheckCrc(void)
 	return true;
 }
 
-// INFO, TMAP, TRKS and FLUX: a 400K disk of bitstream tracks
+// INFO, TMAP, TRKS and FLUX: a 400K or 800K GCR disk of bitstream tracks.
+// Track t of side s is entry t * 2 + s, as in TMAP.
 static Boolean ReadChunks(void)
 {
 	unsigned char	info[60];
@@ -794,6 +839,7 @@ static Boolean ReadChunks(void)
 	Boolean			haveFlux = false;
 	long			offset = 12;
 	short			t;
+	short			s;
 
 	while (offset + 8 <= gMoofSize)
 	{
@@ -829,45 +875,51 @@ static Boolean ReadChunks(void)
 		Say("The MOOF has no INFO, TMAP or TRKS.\n");
 		return false;
 	}
-	if (info[1] != 1)
+	// Disk type 1: 400K, single-sided; 2: 800K, double-sided; 3: 1.44 MB, MFM
+	if (info[1] != 1 && info[1] != 2)
 	{
-		Say("Not a 400K GCR disk image (MOOF disk type 1).\n");
+		Say("Not a 400K or 800K GCR disk image (MOOF disk type 1 or 2): it can't be written.\n");
 		return false;
 	}
 	if (info[4] != 16)
 	{
-		Say("The image's bit cell isn't 2 microseconds.\n");
+		Say("The image's bit cell isn't 2 microseconds: it can't be written.\n");
 		return false;
 	}
+	gSides = info[1];
 	gLargestBits = 0;
 	for (t = 0; t < kTracks; t++)
 	{
-		const unsigned char	*e;
-		short				index = map[t * 2];
+		for (s = 0; s < gSides; s++)
+		{
+			const unsigned char	*e;
+			short				i = t * 2 + s;
+			short				index = map[i];
 
-		if (haveFlux && flux[t * 2] != 0xFF)
-		{
-			Say("The image has flux tracks: only bitstream tracks can be written.\n");
-			return false;
-		}
-		if (index == 0xFF || index >= 160)
-		{
-			Say("A track of side 0 is missing from the image.\n");
-			return false;
-		}
-		e = trks + index * 8;
-		gEntries[t].offset = GetLE16(e) * 512L;
-		gEntries[t].bits = GetLE32(e + 4);
-		if (gEntries[t].bits < 40000 || gEntries[t].bits > kMaxTrackBits
-			|| (gEntries[t].bits + 7) / 8 > GetLE16(e + 2) * 512L
-			|| gEntries[t].offset + (gEntries[t].bits + 7) / 8 > gMoofSize)
-		{
-			Say("A track's entry in TRKS is out of range.\n");
-			return false;
-		}
-		if (gEntries[t].bits > gLargestBits)
-		{
-			gLargestBits = gEntries[t].bits;
+			if (haveFlux && flux[i] != 0xFF)
+			{
+				Say("The image has flux tracks: only bitstream tracks can be written.\n");
+				return false;
+			}
+			if (index == 0xFF || index >= 160)
+			{
+				Say("A track is missing from the image.\n");
+				return false;
+			}
+			e = trks + index * 8;
+			gEntries[i].offset = GetLE16(e) * 512L;
+			gEntries[i].bits = GetLE32(e + 4);
+			if (gEntries[i].bits < 40000 || gEntries[i].bits > kMaxTrackBits
+				|| (gEntries[i].bits + 7) / 8 > GetLE16(e + 2) * 512L
+				|| gEntries[i].offset + (gEntries[i].bits + 7) / 8 > gMoofSize)
+			{
+				Say("A track's entry in TRKS is out of range.\n");
+				return false;
+			}
+			if (gEntries[i].bits > gLargestBits)
+			{
+				gLargestBits = gEntries[i].bits;
+			}
 		}
 	}
 	return true;
@@ -1008,14 +1060,14 @@ static void PutBits(BitWriter *w, const unsigned char *src, long from, long coun
 	}
 }
 
-// The track's bits in gTrackBits, followed by its first kWrapBits bits again,
-// so that what crosses the end of the track can be read straight
-static Boolean LoadTrack(short track)
+// The bits of entry index (track * 2 + side) in gTrackBits, followed by its
+// first kWrapBits bits again, so that what crosses the end can be read straight
+static Boolean LoadTrack(short index)
 {
 	BitWriter	w;
-	long		bits = gEntries[track].bits;
+	long		bits = gEntries[index].bits;
 
-	if (!ReadAt(gEntries[track].offset, (bits + 7) / 8, gTrackBits))
+	if (!ReadAt(gEntries[index].offset, (bits + 7) / 8, gTrackBits))
 	{
 		return false;
 	}
@@ -1031,15 +1083,23 @@ static short SectorsOnTrack(short track)
 	return 12 - track / 16;
 }
 
+// The third value of an address field: the side in bit 5, the track's bit 6
+// in bit 0 (800K drive ERS 669-0452-A, the header field)
+static short SideValue(short index)
+{
+	return ((index & 1) << 5) | (index >> 7);
+}
+
 // After an address mark at mark: the address field, then the data field. A
 // data field is D5 AA AD, the sector, 699 nibbles of data, 4 of checksum, DE AA.
-static Boolean ParseSector(short track, long *pos, long limit, long mark, TrackPlan *plan)
+static Boolean ParseSector(short index, long *pos, long limit, long mark, TrackPlan *plan)
 {
 	unsigned char	n[5];
 	unsigned char	last[3];
 	long			at = 0;
 	short			i;
 	short			s = plan->sectors;
+	short			track = index >> 1;
 
 	last[1] = 0;
 	last[2] = 0;
@@ -1052,7 +1112,7 @@ static Boolean ParseSector(short track, long *pos, long limit, long mark, TrackP
 			return false;
 		}
 	}
-	if (gDecode[n[0]] != (track & 63) || gDecode[n[2]] != (track >> 6) || gDecode[n[1]] >= kMaxSectors
+	if (gDecode[n[0]] != (track & 63) || gDecode[n[2]] != SideValue(index) || gDecode[n[1]] >= kMaxSectors
 		|| ((gDecode[n[0]] ^ gDecode[n[1]] ^ gDecode[n[2]] ^ gDecode[n[3]]) & 63) != gDecode[n[4]]
 		|| s >= kMaxSectors)
 	{
@@ -1106,13 +1166,28 @@ static Boolean ParseSector(short track, long *pos, long limit, long mark, TrackP
 	return true;
 }
 
-// Finds the sectors of the track in gTrackBits, in the order they pass
-static Boolean ParseTrack(short track, TrackPlan *plan)
+// Keeps a sync area between sectors if it is long enough to work with
+static void AddArea(TrackPlan *plan, long from, long end)
+{
+	if (end - from >= kMinArea && plan->areas < kMaxAreas)
+	{
+		plan->areaStart[plan->areas] = from;
+		plan->areaLength[plan->areas] = end - from;
+		plan->areas++;
+	}
+}
+
+// Finds what can be read of track index in gTrackBits, in the order it
+// passes: the sectors, and the sync areas between them. A track is standard
+// if all its sectors are there, once each, and nothing else was found.
+static void ParseTrack(short index, TrackPlan *plan)
 {
 	unsigned char	last[3];
 	long			starts[3];
 	long			limit;
 	long			pos = 0;
+	long			areaFrom = -1;
+	long			areaEnd = 0;
 	short			i;
 	short			k;
 
@@ -1121,8 +1196,10 @@ static Boolean ParseTrack(short track, TrackPlan *plan)
 	starts[1] = 0;
 	starts[2] = 0;
 
-	plan->bits = gEntries[track].bits;
+	plan->bits = gEntries[index].bits;
 	plan->sectors = 0;
+	plan->areas = 0;
+	plan->standard = true;
 	limit = plan->bits + kWrapBits - 16;
 	while (pos >= 0)
 	{
@@ -1138,21 +1215,53 @@ static Boolean ParseTrack(short track, TrackPlan *plan)
 		{
 			break;
 		}
+		// A sync area: FF after FF, with two zeros between them or none
+		if (last[2] == 0xFF && areaFrom >= 0 && (at == areaEnd || at == areaEnd + 2))
+		{
+			areaEnd = at + 8;
+			continue;
+		}
+		if (areaFrom >= 0)
+		{
+			AddArea(plan, areaFrom, (at >= areaEnd + 2) ? areaEnd + 2 : areaEnd);
+			areaFrom = -1;
+		}
+		if (last[2] == 0xFF && at < plan->bits)
+		{
+			areaFrom = at;
+			areaEnd = at + 8;
+			continue;
+		}
 		if (last[0] == 0xD5 && last[1] == 0xAA && last[2] == 0x96)
 		{
 			if (starts[0] >= plan->bits)
 			{
 				break;
 			}
-			if (!ParseSector(track, &pos, limit, starts[0], plan))
+			if (!ParseSector(index, &pos, limit, starts[0], plan))
 			{
-				return false;
+				plan->standard = false;
 			}
 		}
 	}
-	if (plan->sectors != SectorsOnTrack(track))
+	// What the first area holds is part of the last one if it goes over the end
+	if (plan->areas > 1)
 	{
-		return false;
+		long	over = plan->areaStart[plan->areas - 1] + plan->areaLength[plan->areas - 1] - plan->bits;
+
+		while (plan->areas > 1 && plan->areaStart[0] < over)
+		{
+			for (i = 1; i < plan->areas; i++)
+			{
+				plan->areaStart[i - 1] = plan->areaStart[i];
+				plan->areaLength[i - 1] = plan->areaLength[i];
+			}
+			plan->areas--;
+		}
+	}
+	if (plan->sectors != SectorsOnTrack(index >> 1))
+	{
+		plan->standard = false;
 	}
 	for (i = 0; i < plan->sectors; i++)
 	{
@@ -1160,11 +1269,10 @@ static Boolean ParseTrack(short track, TrackPlan *plan)
 		{
 			if (plan->number[i] == plan->number[k])
 			{
-				return false;
+				plan->standard = false;
 			}
 		}
 	}
-	return true;
 }
 
 // A sync group at pos: 1111111100, after two zeros
@@ -1174,8 +1282,8 @@ static Boolean IsGroupAt(long pos)
 		&& !GetBit(gTrackBits, pos + 8) && !GetBit(gTrackBits, pos + 9);
 }
 
-// The sync groups of a gap that can be removed, or before which more can go:
-// not in its first 16 bits nor in its last 24
+// The sync groups of an area that can be taken out: not in its first 16 bits
+// nor in its last 24
 static short CountGroups(long from, long length)
 {
 	long	p = from + kKeepBefore;
@@ -1197,15 +1305,14 @@ static short CountGroups(long from, long length)
 	return count;
 }
 
-// Appends a gap, with insert sync groups put before its first group, or its
-// first remove groups taken out
-static void CopyGap(BitWriter *w, long from, long length, short insert, short remove)
+// Appends a sync area with its first remove groups taken out
+static void CopyGap(BitWriter *w, long from, long length, short remove)
 {
 	long	p = from + kKeepBefore;
 	long	last = from + length - kKeepAfter - kGroupBits;
 	long	copied = from;
 
-	while ((insert > 0 || remove > 0) && p <= last)
+	while (remove > 0 && p <= last)
 	{
 		if (!IsGroupAt(p))
 		{
@@ -1213,43 +1320,62 @@ static void CopyGap(BitWriter *w, long from, long length, short insert, short re
 			continue;
 		}
 		PutBits(w, gTrackBits, copied, p - copied);
-		copied = p;
-		if (insert > 0)
-		{
-			for (; insert > 0; insert--)
-			{
-				PutBits(w, kSyncGroup, 0, kGroupBits);
-			}
-		}
-		else
-		{
-			copied += kGroupBits;
-			remove--;
-		}
+		copied = p + kGroupBits;
+		remove--;
 		p += kGroupBits;
 	}
 	PutBits(w, gTrackBits, copied, from + length - copied);
 }
 
-// Makes the bits to write for a turn of gReport.cells cells, in gStream: from
-// the largest gap on, each sector as it is, and the gaps with sync groups
-// added or removed to fill the turn; then the first bits again, to cover the
-// start of the write. Returns false if the turn is out of range.
+// Appends count bits of the track from bit from on, going round its end
+static void CopyTrackBits(BitWriter *w, long from, long count)
+{
+	long	n = gPlan->bits;
+
+	while (from >= n)
+	{
+		from -= n;
+	}
+	while (count > 0)
+	{
+		long	part = n - from;
+
+		if (part > count)
+		{
+			part = count;
+		}
+		PutBits(w, gTrackBits, from, part);
+		count -= part;
+		from = 0;
+	}
+}
+
+// Makes the bits to write for a turn of gReport.cells cells, in gStream. Only
+// standard sync groups (1111111100) in sync areas between sectors are taken
+// out, when the turn is shorter than the track; all the other bits are
+// written as they are. The write starts in the longest sync area, and ends
+// with more sync groups over its start: a longer turn only makes that area
+// longer. Returns false if the turn is out of range.
 static Boolean BuildStream(void)
 {
 	TrackPlan	*p = gPlan;
 	long		n = p->bits;
-	short		k = p->sectors;
-	long		gapFrom[kMaxSectors];
-	long		gapLength[kMaxSectors];
-	short		groups[kMaxSectors];
-	short		insert[kMaxSectors];
-	short		remove[kMaxSectors];
 	long		d = gReport.cells - n;
-	long		added = 0;
+	// Static: on the stack, GCC 16.1 (m68k, -O2) stored length[] 728 bytes too low
+	static long		at[kMaxAreas];
+	static long		from[kMaxAreas];
+	static long		length[kMaxAreas];
+	static long		size[kMaxAreas];
+	static short	most[kMaxAreas];
+	static short	remove[kMaxAreas];
+	short		count = 0;
+	long		start = 0;
+	long		room = 0;
+	long		left = 0;
+	long		pos;
 	long		total;
 	BitWriter	w;
-	short		z = 0;
+	short		z = -1;
 	short		i;
 	short		j;
 
@@ -1258,128 +1384,252 @@ static Boolean BuildStream(void)
 		gReport.result = kBadTurn;
 		return false;
 	}
-	for (i = 0; i < k; i++)
+
+	// The write starts at a sync group of the longest area, kStartRoom bits
+	// before its end if it is long enough: what the end of the write covers
+	// again falls on those
+	for (i = 0; i < p->areas; i++)
 	{
-		gapFrom[i] = p->end[(i + k - 1) % k];
-		gapLength[i] = p->start[i] - gapFrom[i];
-		if (gapLength[i] < 0)
-		{
-			gapLength[i] += n;
-		}
-		groups[i] = CountGroups(gapFrom[i], gapLength[i]);
-		insert[i] = 0;
-		remove[i] = 0;
-		if (gapLength[i] > gapLength[z])
+		if (z < 0 || p->areaLength[i] > p->areaLength[z])
 		{
 			z = i;
 		}
 	}
-
-	if (d > kExactWindow)
+	if (z >= 0)
 	{
-		// Add d / 10 groups, in turn to each gap that has a group
-		long	left = d / kGroupBits;
-		Boolean	any = true;
+		long	zFrom = p->areaStart[z];
+		long	zEnd = zFrom + p->areaLength[z];
 
-		while (left > 0 && any)
+		start = zEnd - kStartRoom;
+		if (start < zFrom + kKeepBefore)
 		{
-			any = false;
-			for (j = 0; j < k && left > 0; j++)
-			{
-				i = (z + j) % k;
-				if (groups[i] > 0)
-				{
-					insert[i]++;
-					left--;
-					any = true;
-				}
-			}
+			start = zFrom + kKeepBefore;
+		}
+		while (start + kGroupBits <= zEnd && !IsGroupAt(start))
+		{
+			start++;
+		}
+		if (start + kGroupBits > zEnd)
+		{
+			start = zFrom;
+		}
+		room = zEnd - start;
+	}
+
+	// The areas in the order the write meets them, from start on (positions
+	// past the track's end stand for the next turn); the longest one's part
+	// before start comes last
+	for (i = 0; i < p->areas; i++)
+	{
+		long	u = p->areaStart[i];
+		long	len = p->areaLength[i];
+
+		if (i == z)
+		{
+			u += n;
+			len = start - p->areaStart[i];
+		}
+		else if (u < start)
+		{
+			u += n;
+		}
+		for (j = count; j > 0 && at[j - 1] > u; j--)
+		{
+			at[j] = at[j - 1];
+			from[j] = from[j - 1];
+			length[j] = length[j - 1];
+			size[j] = size[j - 1];
+		}
+		at[j] = u;
+		from[j] = (u >= n) ? u - n : u;
+		length[j] = len;
+		size[j] = p->areaLength[i];
+		count++;
+	}
+
+	// The turn is shorter than the track: sync groups come out, one at a
+	// time from the longest area, none of which gets shorter than kAreaKeep
+	if (d < -kNoEditBits)
+	{
+		left = (-d - kNoEditBits + kGroupBits - 1) / kGroupBits;
+	}
+	for (i = 0; i < count; i++)
+	{
+		long	spare = (size[i] - kAreaKeep) / kGroupBits;
+
+		remove[i] = 0;
+		most[i] = (spare > 0 && left > 0) ? CountGroups(from[i], length[i]) : 0;
+		if (most[i] > spare)
+		{
+			most[i] = (short)spare;
 		}
 	}
-	else if (d < -kExactWindow)
+	gReport.removed = 0;
+	while (left > 0)
 	{
-		// Take out (-d + 9) / 10 groups, in turn from each gap but the first,
-		// and from the first if that isn't enough, keeping it long enough
-		long	left = (-d + kGroupBits - 1) / kGroupBits;
-		Boolean	any = true;
-		short	pass;
+		short	k = -1;
 
-		for (pass = 0; pass < 2; pass++)
+		for (i = 0; i < count; i++)
 		{
-			if (pass == 1)
+			if (remove[i] < most[i] && (k < 0 || size[i] - remove[i] * (long)kGroupBits
+				> size[k] - remove[k] * (long)kGroupBits))
 			{
-				short	spare = (short)((gapLength[z] - kSpliceGapMin) / kGroupBits);
-
-				groups[z] = (spare < groups[z]) ? spare : groups[z];
-			}
-			any = true;
-			while (left > 0 && any)
-			{
-				any = false;
-				for (j = 0; j < k && left > 0; j++)
-				{
-					i = (z + j) % k;
-					if ((i != z || pass == 1) && remove[i] < groups[i])
-					{
-						remove[i]++;
-						left--;
-						any = true;
-					}
-				}
+				k = i;
 			}
 		}
-	}
-	for (i = 0; i < k; i++)
-	{
-		added += (insert[i] - remove[i]) * (long)kGroupBits;
+		if (k < 0)
+		{
+			break;
+		}
+		remove[k]++;
+		gReport.removed++;
+		left--;
 	}
 
-	// tail: the bits written again over the start, so that the write ends
-	// kOverlapBits after where it started, in whole bytes
-	gReport.added = added;
-	gReport.tail = kOverlapBits + d - added;
+	// tail: bits written after the track, over the start, so that the write
+	// ends kOverlapBits after where it started, in whole bytes
+	gReport.tail = kOverlapBits + d + gReport.removed * kGroupBits;
 	if (gReport.tail < 16)
 	{
 		gReport.tail = 16;
 	}
-	total = n + added + gReport.tail;
+	total = n - gReport.removed * kGroupBits + gReport.tail;
 	gReport.tail += (8 - (total & 7)) & 7;
-	total = n + added + gReport.tail;
+	total = n - gReport.removed * kGroupBits + gReport.tail;
 	if (total / 8 + 2 > gStreamSize)
 	{
 		gReport.result = kTooBig;
 		return false;
 	}
-	gReport.spill = n + added - gReport.cells;
-	gReport.lostSector = -1;
-	if (gReport.spill > 0 && gReport.spill + gReport.tail + kResyncBits
-		> gapLength[z] + (insert[z] - remove[z]) * (long)kGroupBits)
-	{
-		gReport.lostSector = p->number[z];
-	}
+	gReport.spill = n - gReport.removed * kGroupBits - gReport.cells;
+	gReport.overrun = gReport.spill + gReport.tail - room;
+	gReport.start = (start >= n) ? start - n : start;
+	gReport.startArea = (z >= 0) ? p->areaLength[z] : 0;
 
 	w.base = gStream;
 	w.pos = 0;
-	for (j = 0; j < k; j++)
+	pos = start;
+	gReport.edits = 0;
+	for (i = 0; i < count; i++)
 	{
-		long	length;
-
-		i = (z + j) % k;
-		CopyGap(&w, gapFrom[i], gapLength[i], insert[i], remove[i]);
-		length = p->end[i] - p->start[i];
-		if (length < 0)
+		CopyTrackBits(&w, pos, at[i] - pos);
+		CopyGap(&w, from[i], length[i], remove[i]);
+		pos = at[i] + length[i];
+		if (remove[i] > 0)
 		{
-			length += n;
+			gEditAt[gReport.edits] = from[i];
+			gEditGroups[gReport.edits] = remove[i];
+			gReport.edits++;
 		}
-		PutBits(&w, gTrackBits, p->start[i], length);
 	}
-	PutBits(&w, gStream, 0, gReport.tail);
+	CopyTrackBits(&w, pos, start + n - pos);
+	if (z >= 0)
+	{
+		// More sync groups, as the area before start ends with one
+		for (pos = 0; pos + kGroupBits <= gReport.tail; pos += kGroupBits)
+		{
+			PutBits(&w, kSyncGroup, 0, kGroupBits);
+		}
+		PutBits(&w, kSyncGroup, 0, gReport.tail - pos);
+	}
+	else
+	{
+		// No sync area: the track's first bits again
+		PutBits(&w, gStream, 0, gReport.tail);
+	}
 	gReport.bytes = w.pos / 8;
 	return true;
 }
 
-// The volume "Scratch" in the internal drive, and no other floppy disk in
-// place. Returns false, having said why, if not.
+// Which drive gDrive is, and so the IWM's drive select (/ENBL1 internal,
+// /ENBL2 external) and, on the SE, VIA PA4. The Disk Driver's control call 23
+// tells where a drive is (Inside Macintosh V-470); the Plus's driver doesn't
+// have it, and numbers its internal drive 1 and its external drive 2 (V-469).
+// The SE's PA4 enables the lower internal drive when high, the optional upper
+// one when low (Guide to the Macintosh Family Hardware, 2nd edition, table 4-3).
+static Boolean FindDrive(void)
+{
+	static const unsigned char	kInternal[] = "\pthe internal drive";
+	static const unsigned char	kLower[] = "\pthe lower internal drive";
+	static const unsigned char	kUpper[] = "\pthe upper internal drive";
+	static const unsigned char	kExternal[] = "\pthe external drive";
+	ParamBlockRec				control;
+	char						*p = (char *)&control;
+	long						info = 0;
+	Boolean						external;
+	Boolean						secondary;
+	short						i;
+
+	for (i = 0; i < (short)sizeof(control); i++)
+	{
+		p[i] = 0;
+	}
+	control.cntrlParam.ioCRefNum = kSonyRefNum;
+	control.cntrlParam.ioVRefNum = gDrive;
+	control.cntrlParam.csCode = kDriveInfo;
+	AddText("Drive ");
+	AddDecimal(gDrive);
+	if (PBControlSync(&control) == noErr)
+	{
+		BlockMoveData(control.cntrlParam.csParam, &info, sizeof(info));
+		AddText(", the Disk Driver's drive information ");
+		AddHex((unsigned char)(info >> 8));
+		AddHex((unsigned char)info);
+		AddText("\n");
+		// Bit 8: external; bit 9: SCSI; bit 11: secondary
+		if (info & 0x0200)
+		{
+			Say("\"Scratch\" is on a SCSI drive, not on a floppy disk drive. Nothing was written.\n");
+			return false;
+		}
+		external = (info & 0x0100) != 0;
+		secondary = (info & 0x0800) != 0;
+	}
+	else if (gDrive == 1 || gDrive == 2)
+	{
+		AddText(", no drive information from the Disk Driver\n");
+		external = gDrive == 2;
+		secondary = false;
+	}
+	else
+	{
+		Say("\"Scratch\" is in drive ");
+		SayDecimal(gDrive);
+		Say(", which this program doesn't know. Nothing was written.\n");
+		return false;
+	}
+	gDriveSel = -1;
+	if (external)
+	{
+		gSelect = kExtDrive;
+		gDriveName = kExternal;
+	}
+	else if (!secondary)
+	{
+		gSelect = kIntDrive;
+		gDriveName = kInternal;
+		if (gIsSE)
+		{
+			gDriveSel = 1;
+			gDriveName = kLower;
+		}
+	}
+	else if (gIsSE)
+	{
+		gSelect = kIntDrive;
+		gDriveSel = 0;
+		gDriveName = kUpper;
+	}
+	else
+	{
+		Say("\"Scratch\" is in a second internal drive, which only the SE can have. Nothing was written.\n");
+		return false;
+	}
+	return true;
+}
+
+// The one floppy disk in place, in any drive: the volume "Scratch", not
+// locked. Returns false, having said why, if not.
 static Boolean FindTarget(void)
 {
 	static const unsigned char	kScratch[] = "\pScratch";
@@ -1390,7 +1640,6 @@ static Boolean FindTarget(void)
 	ParamBlockRec				control;
 	DrvSts						status;
 	short						disks = 0;
-	Boolean						internal = false;
 	Boolean						found = false;
 
 	for (q = *(DriveElement **)kLMDrvQHead; q; q = q->next)
@@ -1401,20 +1650,21 @@ static Boolean FindTarget(void)
 		if (q->refNum == kSonyRefNum && inPlace > 0 && inPlace < 8)
 		{
 			disks++;
-			if (q->number == kInternalDrive)
-			{
-				internal = true;
-			}
+			gDrive = q->number;
 		}
 	}
-	if (!internal)
+	if (disks == 0)
 	{
-		Say("No disk in the internal floppy drive.\n");
+		Say("No floppy disk in a drive: insert \"Scratch\". Nothing was written.\n");
 		return false;
 	}
 	if (disks != 1)
 	{
-		Say("Eject the floppy disks other than \"Scratch\" first.\n");
+		Say("Eject the floppy disks other than \"Scratch\" first. Nothing was written.\n");
+		return false;
+	}
+	if (!FindDrive())
+	{
 		return false;
 	}
 	for (index = 0; index < (short)sizeof(status); index++)
@@ -1426,11 +1676,13 @@ static Boolean FindTarget(void)
 		((char *)&control)[index] = 0;
 	}
 	control.cntrlParam.ioCRefNum = kSonyRefNum;
-	control.cntrlParam.ioVRefNum = kInternalDrive;
+	control.cntrlParam.ioVRefNum = gDrive;
 	control.cntrlParam.csCode = kDriveStatus;
 	if (PBStatusSync(&control) != noErr)
 	{
-		Say("The Sony driver gives no status for the internal drive.\n");
+		Say("The Sony driver gives no status for ");
+		SayText(gDriveName);
+		Say(". Nothing was written.\n");
 		return false;
 	}
 	BlockMoveData(control.cntrlParam.csParam, &status, sizeof(status));
@@ -1451,14 +1703,16 @@ static Boolean FindTarget(void)
 		{
 			break;
 		}
-		if (pb.volumeParam.ioVDrvInfo == kInternalDrive && pb.volumeParam.ioVDRefNum == kSonyRefNum)
+		if (pb.volumeParam.ioVDrvInfo == gDrive && pb.volumeParam.ioVDRefNum == kSonyRefNum)
 		{
 			found = true;
 		}
 	}
 	if (!found)
 	{
-		Say("The disk in the internal drive isn't mounted.\n");
+		Say("The disk in ");
+		SayText(gDriveName);
+		Say(" isn't mounted. Nothing was written.\n");
 		return false;
 	}
 	if (name[0] != kScratch[0])
@@ -1474,7 +1728,9 @@ static Boolean FindTarget(void)
 	}
 	if (!found)
 	{
-		Say("The disk in the internal drive is \"");
+		Say("The disk in ");
+		SayText(gDriveName);
+		Say(" is \"");
 		SayText(name);
 		Say("\", not \"Scratch\". Nothing was written.\n");
 		return false;
@@ -1494,7 +1750,7 @@ static Boolean Confirm(void)
 	static const unsigned char	kScratch[] = "\pScratch";
 	short						item;
 
-	ParamText(kScratch, gMoofName, NULL, NULL);
+	ParamText(kScratch, gMoofName, gDriveName, NULL);
 	InitCursor();
 	// No click or key from before the alert counts as an answer
 	FlushEvents(mDownMask | mUpMask | keyDownMask | autoKeyMask, 0);
@@ -1528,7 +1784,7 @@ static Boolean Unmount(void)
 	return true;
 }
 
-// Ejects the disk of the internal drive, given by its drive number
+// Ejects the disk of the drive, given by its drive number
 static void EjectDisk(void)
 {
 	ParamBlockRec	pb;
@@ -1539,7 +1795,7 @@ static void EjectDisk(void)
 	{
 		p[i] = 0;
 	}
-	pb.volumeParam.ioVRefNum = kInternalDrive;
+	pb.volumeParam.ioVRefNum = gDrive;
 	(void)PBEject(&pb);
 }
 
@@ -1705,7 +1961,7 @@ static Boolean WaitSense(short reg, Boolean value, unsigned long clocks)
 	return true;
 }
 
-// Enables the internal drive and checks it: there, with a disk, double-sided
+// Enables the drive of "Scratch" and checks it: there, with a disk, double-sided
 // (an 800K drive or a SuperDrive, which keep their own speed), not locked;
 // then turns its motor on if it is off, and waits for /READY.
 static Boolean StartDrive(void)
@@ -1716,11 +1972,10 @@ static Boolean StartDrive(void)
 	(void)gIwm[kQ7L];
 	(void)gIwm[kQ6L];
 	(void)gIwm[kPh3L];
-	(void)gIwm[kIntDrive];
-	if (gIsSE)
+	(void)gIwm[gSelect];
+	if (gDriveSel >= 0)
 	{
-		// The lower internal drive (Guide to the Macintosh Family Hardware, table 4-3)
-		gVia[kViaBufA] |= kViaDriveSel;
+		gVia[kViaBufA] = gDriveSel ? (gVia[kViaBufA] | kViaDriveSel) : (gVia[kViaBufA] & ~kViaDriveSel);
 	}
 	(void)gIwm[kMotorOn];
 	status = ReadStatus();
@@ -1915,27 +2170,42 @@ static long TrackWork(void)
 	{
 		return 0;
 	}
-	SelectRegister(kRegReadHead0);
-	WaitClocks(kViaMs);
-	if (!CheckTrack())
+	if (gSide == 0)
 	{
-		gCalibrated = false;
-		if (!SeekTo(gTrack))
-		{
-			return 0;
-		}
 		SelectRegister(kRegReadHead0);
 		WaitClocks(kViaMs);
 		if (!CheckTrack())
 		{
-			gReport.result = kWrongTrack;
+			gCalibrated = false;
+			if (!SeekTo(gTrack))
+			{
+				return 0;
+			}
+			SelectRegister(kRegReadHead0);
+			WaitClocks(kViaMs);
+			if (!CheckTrack())
+			{
+				gReport.result = kWrongTrack;
+				return 0;
+			}
+		}
+		if (!MeasureTurn())
+		{
+			gReport.result = kNoTurn;
 			return 0;
 		}
+		gTurnVia = gReport.turnVia;
+		gTimeCells = gReport.timeCells;
+		gDataCells = gReport.dataCells;
+		gCells = gReport.cells;
 	}
-	if (!MeasureTurn())
+	else
 	{
-		gReport.result = kNoTurn;
-		return 0;
+		// Side 1 turns with side 0, which was timed before it was written
+		gReport.turnVia = gTurnVia;
+		gReport.timeCells = gTimeCells;
+		gReport.dataCells = gDataCells;
+		gReport.cells = gCells;
 	}
 	if (!BuildStream())
 	{
@@ -1951,8 +2221,8 @@ static long TrackWork(void)
 		gReport.result = kNotReady;
 		return 0;
 	}
-	// Head 0, which takes 100 us at most to settle after SEL changes
-	SelectRegister(kRegReadHead0);
+	// The head, which takes 100 us at most to settle after SEL changes
+	SelectRegister(gSide ? kRegReadHead1 : kRegReadHead0);
 	WaitClocks(kViaMs / 4);
 	before = Elapse(0);
 	switch (WriteTrack(gIwm, gStream, gReport.bytes, &gReport.written))
@@ -2087,27 +2357,40 @@ static void ReportTrack(void)
 {
 	TrackReport	*r = &gReport;
 	char		s[16];
+	short		i;
 
 	AddText("T ");
 	AddDecimal(gTrack);
+	if (gSides == 2)
+	{
+		AddText(" side ");
+		AddDecimal(gSide);
+	}
 	AddText(" ");
 	AddText(kResultText[r->result]);
+	FormatDecimal(s, gTrack);
+	ScreenText("t");
+	ScreenText(s);
+	if (gSides == 2)
+	{
+		ScreenText(gSide ? "/1 " : "/0 ");
+	}
+	else
+	{
+		ScreenText(" ");
+	}
+	ScreenText(kResultText[r->result]);
 	if (r->bytes == 0 && r->turnVia == 0)
 	{
 		AddText("; status ");
 		AddHex((unsigned char)r->status);
 		AddText("\n");
-		ScreenText("t");
-		FormatDecimal(s, gTrack);
-		ScreenText(s);
-		ScreenText(" ");
-		ScreenText(kResultText[r->result]);
 		ScreenText("\n");
 		return;
 	}
 	AddText(": ");
 	AddDecimal(gPlan->sectors);
-	AddText(" sectors, ");
+	AddText(gPlan->standard ? " sectors, " : " sectors, not a standard track, ");
 	AddDecimal(gPlan->bits);
 	AddText(" bits; turn ");
 	AddDecimal(r->turnVia);
@@ -2115,21 +2398,37 @@ static void ReportTrack(void)
 	AddDecimal(r->timeCells);
 	AddText(" cells (");
 	AddDecimal(r->dataCells);
-	AddText(" by the data fields); gaps ");
-	AddSigned(r->added);
-	AddText(", tail ");
+	AddText(" by the data fields), ");
+	AddSigned(r->cells - gPlan->bits);
+	AddText("; start at bit ");
+	AddDecimal(r->start);
+	if (r->startArea > 0)
+	{
+		AddText(" in a sync area of ");
+		AddDecimal(r->startArea);
+		AddText(" bits");
+	}
+	else
+	{
+		AddText(", no sync area");
+	}
+	AddText("; ");
+	AddDecimal(r->removed);
+	AddText(" sync groups out");
+	for (i = 0; i < r->edits; i++)
+	{
+		AddText(i ? ", " : " (");
+		AddDecimal(gEditGroups[i]);
+		AddText(" at ");
+		AddDecimal(gEditAt[i]);
+	}
+	AddText(r->edits ? "); tail " : "; tail ");
 	AddDecimal(r->tail);
-	if (r->spill > 0)
+	if (r->overrun > 0)
 	{
 		AddText(", ");
-		AddDecimal(r->spill);
-		AddText(" bits over a turn");
-	}
-	if (r->lostSector >= 0)
-	{
-		AddText(", sector ");
-		AddDecimal(r->lostSector);
-		AddText(" overwritten");
+		AddDecimal(r->overrun);
+		AddText(" bits after the start's sync written over");
 	}
 	AddText("; wrote ");
 	AddDecimal(r->written);
@@ -2156,36 +2455,28 @@ static void ReportTrack(void)
 	AddHex((unsigned char)r->status);
 	AddText("\n");
 
-	FormatDecimal(s, gTrack);
-	ScreenText("t");
-	ScreenText(s);
-	ScreenText(" ");
-	ScreenText(kResultText[r->result]);
 	if (r->result == kTrackOk)
 	{
-		ScreenText(", gaps ");
-		if (r->added >= 0)
-		{
-			ScreenText("+");
-		}
-		FormatDecimal(s, r->added);
-		ScreenText(s);
 		ScreenText(", ");
+		FormatDecimal(s, -r->removed);
+		ScreenText(s);
+		ScreenText(" groups, ");
 		FormatDecimal(s, r->verified);
 		ScreenText(s);
 		ScreenText("/");
 		FormatDecimal(s, gPlan->sectors);
 		ScreenText(s);
 		ScreenText(" sectors read back");
-		if (r->lostSector >= 0)
+		if (r->overrun > 0)
 		{
-			ScreenText(", sector lost");
+			ScreenText(", start written over");
 		}
 	}
 	ScreenText("\n");
 }
 
-// Writes the tracks, 0 to 79, until one fails. Returns the tracks written.
+// Writes the tracks, 0 to 79, side 0 then side 1 of each, until one fails.
+// Returns the tracks written.
 static short WriteAll(void)
 {
 	unsigned short	sr;
@@ -2196,17 +2487,22 @@ static short WriteAll(void)
 	Boolean			ok = true;
 
 	gCalibrated = false;
-	for (t = 0; t < kTracks && ok; t++)
+	for (t = 0; t < kTracks * 2 && ok; t++)
 	{
 		long	result;
 		short	i;
 		char	*p = (char *)&gReport;
 
+		if ((t & 1) >= gSides)
+		{
+			continue;
+		}
 		for (i = 0; i < (short)sizeof(gReport); i++)
 		{
 			p[i] = 0;
 		}
-		gTrack = t;
+		gTrack = t >> 1;
+		gSide = t & 1;
 		gPlan = &gPlans[t];
 		gNibbleCount = 0;
 		if (!LoadTrack(t))
@@ -2274,6 +2570,7 @@ int main(void)
 	unsigned long		start;
 	FInfo				info;
 	short				written;
+	short				odd;
 	short				t;
 	short				i;
 
@@ -2345,7 +2642,7 @@ int main(void)
 	gTrackBits = (unsigned char *)NewPtrClear((kMaxTrackBits + kWrapBits) / 8 + 16);
 	gStream = (unsigned char *)NewPtrClear(gStreamSize);
 	gNibbles = (unsigned char *)NewPtrClear(kMaxTrackBits / 8 + 1000);
-	gPlans = (TrackPlan *)NewPtrClear((long)kTracks * sizeof(TrackPlan));
+	gPlans = (TrackPlan *)NewPtrClear((long)kTracks * 2 * sizeof(TrackPlan));
 	if (gTrackBits == NULL || gStream == NULL || gNibbles == NULL || gPlans == NULL)
 	{
 		Say("Not enough memory.\n");
@@ -2354,7 +2651,7 @@ int main(void)
 
 	if (!OpenMoof())
 	{
-		Say("No MOOF file: put IWMCheck3.moof next to MOOFWrite. Nothing was written.\n");
+		Say("No MOOF file chosen. Nothing was written.\n");
 		goto done;
 	}
 	Say("Image \"");
@@ -2365,17 +2662,37 @@ int main(void)
 		Say("Nothing was written.\n");
 		goto done;
 	}
-	for (t = 0; t < kTracks; t++)
+	odd = 0;
+	for (t = 0; t < kTracks * 2; t++)
 	{
-		if (!LoadTrack(t) || !ParseTrack(t, &gPlans[t]))
+		if ((t & 1) >= gSides)
 		{
-			Say("Track ");
-			SayDecimal(t);
-			Say(" of the image doesn't have the sectors of a 400K disk. Nothing was written.\n");
+			continue;
+		}
+		if (!LoadTrack(t))
+		{
+			Say("Can't read the MOOF file. Nothing was written.\n");
 			goto done;
 		}
+		ParseTrack(t, &gPlans[t]);
+		if (!gPlans[t].standard)
+		{
+			odd++;
+			Say("Track ");
+			SayDecimal(t >> 1);
+			if (gSides == 2)
+			{
+				Say(t & 1 ? " side 1" : " side 0");
+			}
+			Say(" isn't standard (");
+			SayDecimal(gPlans[t].sectors);
+			Say(" sectors found): it is written as it is\n");
+		}
 	}
-	Say("80 tracks of 8 to 12 sectors, ");
+	SayDecimal(gSides == 2 ? 160 : 80);
+	Say(gSides == 2 ? " tracks (800K, two sides), " : " tracks (400K, one side), ");
+	SayDecimal(odd);
+	Say(" not standard; ");
 	SayDecimal(gLargestBits);
 	Say(" bits at most\n");
 	SaveText();
@@ -2384,8 +2701,16 @@ int main(void)
 	{
 		goto done;
 	}
-	Say(gTwoSided ? "\"Scratch\" is a two-sided disk: only side 0 is written\n"
-		: "\"Scratch\" is a single-sided disk\n");
+	Say("\"Scratch\" is in ");
+	SayText(gDriveName);
+	if (gSides == 2)
+	{
+		Say(": both sides are written\n");
+	}
+	else
+	{
+		Say(gTwoSided ? ": a two-sided disk, only side 0 is written\n" : ": a single-sided disk\n");
+	}
 	if (!Confirm())
 	{
 		Say("Cancelled: nothing was written.\n");
@@ -2395,14 +2720,17 @@ int main(void)
 	{
 		goto done;
 	}
-	Say("Writing: about 2 minutes. Don't touch the mouse or keyboard.\n");
+	Say(gSides == 2 ? "Writing: about 4 minutes. Don't touch the mouse or keyboard.\n"
+		: "Writing: about 2 minutes. Don't touch the mouse or keyboard.\n");
 	SaveText();
 
 	start = Now();
 	written = WriteAll();
-	if (written == kTracks)
+	if (written == kTracks * gSides)
 	{
-		Say("All 80 tracks written");
+		Say("All ");
+		SayDecimal(written);
+		Say(" tracks written");
 	}
 	else if (written == 0)
 	{
@@ -2418,7 +2746,7 @@ int main(void)
 	SayDecimal(Now() - start);
 	Say(" s. Ejecting the disk.\n");
 	EjectDisk();
-	if (written == kTracks)
+	if (written == kTracks * gSides)
 	{
 		Say("Lock the disk before you insert it again: it mounts as the image's volume.\n");
 	}
