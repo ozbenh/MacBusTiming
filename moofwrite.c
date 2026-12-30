@@ -44,7 +44,7 @@
 #include <TextUtils.h>
 #include <Windows.h>
 
-#define kVersion "3"
+#define kVersion "4"
 
 enum
 {
@@ -52,6 +52,8 @@ enum
 	kLMIWM = 0x1E0,
 	kLMROMBase = 0x2AE,
 	kLMDrvQHead = 0x30A,
+	kLMSonyVars = 0x134,
+	kLMVBLQueue = 0x160,
 	kLMSFSaveDisk = 0x214,
 	kLMCurDirStore = 0x398
 };
@@ -142,6 +144,7 @@ enum
 	kViaMs = 783,
 	kReadyWait = 2 * 783360L,
 	kReadyValid = 50 * 783L,
+	kSettleTurns = 25,
 	kStepWait = 600 * 783L
 };
 
@@ -237,8 +240,22 @@ typedef struct TrackReport
 	long	readyVia;
 	long	tachVia;
 	long	pauseTicks;
+	short	settleTurns;
+	long	settleVia;
+	long	unsteady;
+	Boolean	retimed;
 	short	status;
 } TrackReport;
+
+// A VBL task (Inside Macintosh II-350)
+typedef struct VBLElement
+{
+	struct VBLElement	*next;
+	short				type;
+	unsigned char		*code;
+	short				count;
+	short				phase;
+} VBLElement;
 
 typedef struct BitWriter
 {
@@ -314,6 +331,7 @@ static void		SendCommand(short command, Boolean value);
 static Boolean	WaitSense(short reg, Boolean value, unsigned long clocks);
 static Boolean	StartDrive(void);
 static Boolean	StartMotor(void);
+static void		SettleSpeed(void);
 static Boolean	Step(void);
 static Boolean	Recalibrate(void);
 static Boolean	SeekTo(short track);
@@ -328,6 +346,9 @@ static void		LeaveDrive(void);
 static void		VerifyTrack(void);
 static void		AddDriveNotes(void);
 static void		ReportTrack(void);
+static Boolean	TestsBusy(const unsigned char *code);
+static Boolean	FindSonyTask(void);
+static void		HoldSonyTask(Boolean hold);
 static short	WriteAll(void);
 
 // The 6-and-2 GCR code of the address field's values
@@ -409,6 +430,7 @@ static TrackPlan		*gPlan;
 static TrackReport		gReport;
 static short			gHead;
 static Boolean			gCalibrated;
+static Boolean			gAgain;
 static unsigned char	gSavedBufA;
 static long				gDataVia;
 static short			gDataFields;
@@ -421,6 +443,8 @@ static Boolean			gT2Pending;
 static unsigned short	gT2Count;
 static unsigned short	gTimerLast;
 static unsigned long	gBorrowed;
+
+static unsigned char	*gSonyBusy;
 
 // The results
 static char				*gText;
@@ -1500,8 +1524,9 @@ static Boolean BuildStream(void)
 	}
 
 	// tail: bits written after the track, over the start, so that the write
-	// ends kOverlapBits after where it started, in whole bytes
-	gReport.tail = kOverlapBits + d + gReport.removed * kGroupBits;
+	// ends kOverlapBits after where it started, in whole bytes; less 0.1 % of
+	// the turn, should the disk turn a little faster than when it was timed
+	gReport.tail = kOverlapBits + d + gReport.removed * kGroupBits - gReport.cells / 1000;
 	if (gReport.tail < 16)
 	{
 		gReport.tail = 16;
@@ -2024,6 +2049,40 @@ static Boolean StartMotor(void)
 	return false;
 }
 
+// Times turns by /TACH until two in a row are within 0.05 %, kSettleTurns
+// at most. /READY comes before the speed is steady: on a real SE, a turn
+// timed right after a motor start came out up to 1.1 % long.
+static void SettleSpeed(void)
+{
+	unsigned long	start = Elapse(0);
+	long			last = 0;
+	short			turns;
+
+	for (turns = 1; turns <= kSettleTurns; turns++)
+	{
+		long	diff;
+
+		if (!MeasureTach())
+		{
+			break;
+		}
+		diff = gReport.tachVia - last;
+		if (diff < 0)
+		{
+			diff = -diff;
+		}
+		last = gReport.tachVia;
+		gReport.unsteady = diff;
+		if (turns > 1 && diff <= last / 2000)
+		{
+			gReport.unsteady = 0;
+			break;
+		}
+	}
+	gReport.settleTurns = turns;
+	gReport.settleVia = Elapse(0) - start;
+}
+
 // One track in the direction set: /STEP low, the drive sets it high again
 // when it has counted it, then /READY low when the head has settled
 static Boolean Step(void)
@@ -2225,6 +2284,10 @@ static long TrackWork(void)
 	{
 		return 0;
 	}
+	if (gReport.spinUps > 0)
+	{
+		SettleSpeed();
+	}
 	if (gSide == 0)
 	{
 		short	check;
@@ -2264,6 +2327,24 @@ static long TrackWork(void)
 		gTimeCells = gReport.timeCells;
 		gDataCells = gReport.dataCells;
 		gCells = gReport.cells;
+	}
+	else if (gReport.spinUps > 0 || gAgain)
+	{
+		// The motor started again since side 0 was timed, or this is a second
+		// try: this side's turn, from its address fields if it has any
+		if (!MeasureTach())
+		{
+			gReport.result = kNoTurn;
+			return 0;
+		}
+		SelectRegister(kRegReadHead1);
+		WaitClocks(kViaMs);
+		if (!MeasureTurn() && !TurnFromTach())
+		{
+			gReport.result = kNoTurn;
+			return 0;
+		}
+		gReport.retimed = true;
 	}
 	else
 	{
@@ -2432,6 +2513,24 @@ static void AddDriveNotes(void)
 		AddDecimal(r->spinVia / kViaMs);
 		AddText(" ms");
 	}
+	if (r->settleTurns > 0)
+	{
+		AddText(r->unsteady ? "; speed not steady after " : "; speed steady after ");
+		AddDecimal(r->settleTurns);
+		AddText(" turns, ");
+		AddDecimal(r->settleVia / kViaMs);
+		AddText(" ms");
+		if (r->unsteady)
+		{
+			AddText(", the last two ");
+			AddDecimal(r->unsteady);
+			AddText(" VIA clocks apart");
+		}
+	}
+	if (r->retimed)
+	{
+		AddText("; side 1 timed again");
+	}
 	if (r->readyVia > 2 * kViaMs)
 	{
 		AddText("; /READY low only after ");
@@ -2463,7 +2562,7 @@ static void ReportTrack(void)
 		AddText(" side ");
 		AddDecimal(gSide);
 	}
-	AddText(" ");
+	AddText(gAgain ? " again " : " ");
 	AddText(kResultText[r->result]);
 	FormatDecimal(s, gTrack);
 	ScreenText("t");
@@ -2571,6 +2670,67 @@ static void ReportTrack(void)
 	ScreenText("\n");
 }
 
+// The Disk Driver's VBL task runs every half second. It turns the motor off
+// once the driver's timeout is over, or else looks at each drive for a disk
+// put in, and then disables the drives, which stops the motor (800K drive ERS
+// 669-0452-A, 3.2.4.3). It does nothing while the driver is busy with a call.
+// In the Plus, SE, SE FDHD and Classic ROMs, its queue element is in the
+// driver's variables (SonyVars), 4 bytes in, and its code tests a busy byte
+// at SonyVars + $19 first: found only if so.
+static Boolean FindSonyTask(void)
+{
+	unsigned char	*vars = *(unsigned char **)kLMSonyVars;
+	VBLElement		*q;
+
+	gSonyBusy = NULL;
+	if (vars == NULL)
+	{
+		return false;
+	}
+	for (q = *(VBLElement **)(kLMVBLQueue + 2); q != NULL; q = q->next)
+	{
+		if ((unsigned char *)q == vars + 4 && TestsBusy(q->code))
+		{
+			gSonyBusy = vars + 0x19;
+			return true;
+		}
+	}
+	return false;
+}
+
+// Whether the code starts with TST.B $19(A1) and a BNE, within its first 12
+// instructions words; through one JMP, as System 7 on the Plus puts its own
+// start in front of the ROM's task
+static Boolean TestsBusy(const unsigned char *code)
+{
+	const unsigned char	*c = code;
+	short				i;
+
+	for (i = 0; i < 24; i += 2)
+	{
+		if (c[i] == 0x4A && c[i + 1] == 0x29 && c[i + 2] == 0x00 && c[i + 3] == 0x19 && c[i + 4] == 0x66)
+		{
+			return true;
+		}
+		if (c[i] == 0x4E && c[i + 1] == 0xF9 && c == code)
+		{
+			c = *(const unsigned char **)(c + i + 2);
+			i = -2;
+		}
+	}
+	return false;
+}
+
+// The driver marked busy, so that its VBL task leaves the drive alone; the
+// driver's next call clears it anyway
+static void HoldSonyTask(Boolean hold)
+{
+	if (gSonyBusy != NULL)
+	{
+		*gSonyBusy = hold ? 0xFF : 0;
+	}
+}
+
 // Writes the tracks, 0 to 79, side 0 then side 1 of each, until one fails.
 // Returns the tracks written.
 static short WriteAll(void)
@@ -2586,22 +2746,15 @@ static short WriteAll(void)
 	gCalibrated = false;
 	for (t = 0; t < kTracks * 2 && ok; t++)
 	{
-		long	result;
-		short	i;
-		char	*p = (char *)&gReport;
+		short	tries;
 
 		if ((t & 1) >= gSides)
 		{
 			continue;
 		}
-		for (i = 0; i < (short)sizeof(gReport); i++)
-		{
-			p[i] = 0;
-		}
 		gTrack = t >> 1;
 		gSide = t & 1;
 		gPlan = &gPlans[t];
-		gNibbleCount = 0;
 		if (!LoadTrack(t))
 		{
 			Say("Can't read the MOOF file.\n");
@@ -2609,29 +2762,49 @@ static short WriteAll(void)
 			break;
 		}
 
-		if (done != 0)
+		// A second try if a sector doesn't read back
+		for (tries = 0; tries < 2; tries++)
 		{
-			gReport.pauseTicks = TickCount() - done;
-		}
-		sr = SetSR(0x2700);
-		BorrowTimer();
-		result = CallGuarded(TrackWork);
-		if (result == -2)
-		{
-			gReport.result = kFault;
-			gCalibrated = false;
-			(void)CallGuarded(StopDrive);
-		}
-		LeaveDrive();
-		ReturnTimer();
-		(void)SetSR(sr);
-		done = TickCount();
+			long	result;
+			short	i;
+			char	*p = (char *)&gReport;
 
-		if (gNibbleCount > 0)
-		{
-			VerifyTrack();
+			for (i = 0; i < (short)sizeof(gReport); i++)
+			{
+				p[i] = 0;
+			}
+			gNibbleCount = 0;
+			gAgain = tries > 0;
+			if (done != 0)
+			{
+				gReport.pauseTicks = TickCount() - done;
+			}
+			HoldSonyTask(true);
+			sr = SetSR(0x2700);
+			BorrowTimer();
+			result = CallGuarded(TrackWork);
+			if (result == -2)
+			{
+				gReport.result = kFault;
+				gCalibrated = false;
+				(void)CallGuarded(StopDrive);
+			}
+			LeaveDrive();
+			ReturnTimer();
+			(void)SetSR(sr);
+			done = TickCount();
+
+			if (gNibbleCount > 0)
+			{
+				VerifyTrack();
+			}
+			ReportTrack();
+			if (gReport.result != kTrackOk || gReport.differ == 0)
+			{
+				break;
+			}
 		}
-		ReportTrack();
+		gAgain = false;
 		if (gReport.written > 0)
 		{
 			written++;
@@ -2651,6 +2824,7 @@ static short WriteAll(void)
 	LeaveDrive();
 	ReturnTimer();
 	(void)SetSR(sr);
+	HoldSonyTask(false);
 
 	if (written > 0)
 	{
@@ -2818,6 +2992,8 @@ int main(void)
 		EjectDisk();
 		goto done;
 	}
+	Say(FindSonyTask() ? "The Disk Driver's VBL task is held off while writing.\n"
+		: "The Disk Driver's VBL task wasn't found: it may stop the motor between tracks.\n");
 	Say(gSides == 2 ? "Writing: about 4 minutes. Don't touch the mouse or keyboard.\n"
 		: "Writing: about 2 minutes. Don't touch the mouse or keyboard.\n");
 	SaveText();
