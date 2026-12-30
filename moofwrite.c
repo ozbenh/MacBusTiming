@@ -8,16 +8,18 @@
 // 800K drive ERS 699-0321 and 669-0452-A (control commands with CA0-CA2, SEL
 // and LSTRB, the sense registers, the step and settle times) and Inside
 // Macintosh III (the IWM and VIA addresses of the disk lines; SEL is VIA PA5).
-// It doesn't use the Sony driver. The File Manager is only used to check
-// that the floppy is the volume "Scratch", to unmount it before, and to
-// eject it after.
+// It doesn't use the Sony driver to read or write. The disk to write is the
+// one put in an empty drive while MOOFWrite waits for it; it is never mounted,
+// so it needn't be formatted, nor readable at all. The Sony driver only tells
+// when it is in place, and ejects it at the end.
 //
-// For each track, with interrupts masked: it enables the internal drive,
-// turns its motor on if needed and waits for /READY; recalibrates to track 0
-// (first time) and steps in to the track; reads an address field to check the
-// track; times a turn of the disk with VIA timer 2 (two passes of an address
-// field); writes the MOOF track's bits in one go, through the IWM write state,
-// starting in a sync gap; then reads the track back for a turn.
+// For each track, with interrupts masked: it enables the drive, turns its
+// motor on if needed and waits for /READY; recalibrates to track 0 (first
+// time) and steps in to the track; reads an address field, if there is one,
+// to check the track; times a turn of the disk with VIA timer 2, from /TACH
+// and, if the track has address fields, from two passes of one; writes the
+// MOOF track's bits in one go, through the IWM write state, starting in a
+// sync gap; then reads the track back for a turn.
 //
 // The drive turns at its own speed, so a turn doesn't hold exactly the bits of
 // the MOOF track. The sectors are written bit for bit; the sync gaps between
@@ -99,6 +101,7 @@ enum
 	kRegDiskIn = 0x8,
 	kRegWriteProtect = 0x9,
 	kRegTrack0 = 0xA,
+	kRegTach = 0xB,
 	kRegReady = 0xE
 };
 
@@ -127,6 +130,7 @@ enum
 	kKeepBefore = 16,
 	kKeepAfter = 24,
 	kMaxAreas = 32,
+	kMaxDrives = 8,
 	kMinArea = 96,
 	kAreaKeep = 160,
 	kStartRoom = 160
@@ -231,6 +235,7 @@ typedef struct TrackReport
 	short	spinUps;
 	long	spinVia;
 	long	readyVia;
+	long	tachVia;
 	long	pauseTicks;
 	short	status;
 } TrackReport;
@@ -291,9 +296,10 @@ static void		CopyGap(BitWriter *w, long from, long length, short remove);
 static void		CopyTrackBits(BitWriter *w, long from, long count);
 static Boolean	BuildStream(void);
 static Boolean	FindDrive(void);
-static Boolean	FindTarget(void);
+static short	DiskInPlace(short drive);
+static Boolean	WaitForDisk(void);
+static Boolean	IsMounted(short drive);
 static Boolean	Confirm(void);
-static Boolean	Unmount(void);
 static void		EjectDisk(void);
 static unsigned short	ReadTimer2(void);
 static unsigned long	Elapse(unsigned long expected);
@@ -311,8 +317,10 @@ static Boolean	StartMotor(void);
 static Boolean	Step(void);
 static Boolean	Recalibrate(void);
 static Boolean	SeekTo(short track);
-static Boolean	CheckTrack(void);
+static short	CheckTrack(void);
+static Boolean	MeasureTach(void);
 static Boolean	MeasureTurn(void);
+static Boolean	TurnFromTach(void);
 static long		TrackWork(void);
 static long		ParkHead(void);
 static long		StopDrive(void);
@@ -345,8 +353,8 @@ static const char *const kResultText[] =
 	"drive never ready",
 	"track 0 not found",
 	"a step didn't complete",
-	"no address field of this track: head on the wrong track, or a blank disk",
-	"no address field to time a turn",
+	"address fields of another track: head on the wrong track",
+	"the turn couldn't be timed (emulator mode: from the data fields of a formatted disk only)",
 	"turn out of range",
 	"track too long",
 	"IWM refused the write",
@@ -376,12 +384,10 @@ static TrackPlan		*gPlans;
 static long				gLargestBits;
 
 // The target
-static short			gScratchVRef;
 static short			gDrive;
 static short			gSelect;
 static short			gDriveSel;
 static const unsigned char	*gDriveName;
-static Boolean			gTwoSided;
 
 // Buffers
 static unsigned char	*gTrackBits;
@@ -503,7 +509,8 @@ static void ScreenText(const char *s)
 	}
 }
 
-// Waits for a key, or a click (returned as a Return)
+// Waits for a key, or a click (returned as a Return). A disk put in now is
+// left to the Finder.
 static char WaitForKey(void)
 {
 	EventRecord	event;
@@ -513,7 +520,7 @@ static char WaitForKey(void)
 	for (;;)
 	{
 		SystemTask();
-		if (!GetNextEvent(everyEvent, &event))
+		if (!GetNextEvent(everyEvent & ~diskMask, &event))
 		{
 			continue;
 		}
@@ -1585,7 +1592,7 @@ static Boolean FindDrive(void)
 		// Bit 8: external; bit 9: SCSI; bit 11: secondary
 		if (info & 0x0200)
 		{
-			Say("\"Scratch\" is on a SCSI drive, not on a floppy disk drive. Nothing was written.\n");
+			Say("The disk is on a SCSI drive, not on a floppy disk drive. Nothing was written.\n");
 			return false;
 		}
 		external = (info & 0x0100) != 0;
@@ -1599,7 +1606,7 @@ static Boolean FindDrive(void)
 	}
 	else
 	{
-		Say("\"Scratch\" is in drive ");
+		Say("The disk is in drive ");
 		SayDecimal(gDrive);
 		Say(", which this program doesn't know. Nothing was written.\n");
 		return false;
@@ -1628,73 +1635,104 @@ static Boolean FindDrive(void)
 	}
 	else
 	{
-		Say("\"Scratch\" is in a second internal drive, which only the SE can have. Nothing was written.\n");
+		Say("The disk is in a second internal drive, which only the SE can have. Nothing was written.\n");
 		return false;
 	}
 	return true;
 }
 
-// The one floppy disk in place, in any drive: the volume "Scratch", not
-// locked. Returns false, having said why, if not.
-static Boolean FindTarget(void)
+// The Disk Driver's drive status of drive number drive: diskInPlace, 0 if no
+// disk, 1 or 2 with a disk, -4 to -1 just after an eject (Inside Macintosh
+// II-215)
+static short DiskInPlace(short drive)
 {
-	static const unsigned char	kScratch[] = "\pScratch";
-	HParamBlockRec				pb;
-	Str255						name;
-	DriveElement				*q;
-	short						index;
-	ParamBlockRec				control;
-	DrvSts						status;
-	short						disks = 0;
-	Boolean						found = false;
+	ParamBlockRec	control;
+	DrvSts			status;
+	char			*p = (char *)&control;
+	short			i;
 
-	for (q = *(DriveElement **)kLMDrvQHead; q; q = q->next)
+	for (i = 0; i < (short)sizeof(control); i++)
 	{
-		// Flags before the element: byte 1 is "disk in place", 8 for a hard disk
-		signed char	inPlace = ((signed char *)q)[-3];
-
-		if (q->refNum == kSonyRefNum && inPlace > 0 && inPlace < 8)
-		{
-			disks++;
-			gDrive = q->number;
-		}
-	}
-	if (disks == 0)
-	{
-		Say("No floppy disk in a drive: insert \"Scratch\". Nothing was written.\n");
-		return false;
-	}
-	if (disks != 1)
-	{
-		Say("Eject the floppy disks other than \"Scratch\" first. Nothing was written.\n");
-		return false;
-	}
-	if (!FindDrive())
-	{
-		return false;
-	}
-	for (index = 0; index < (short)sizeof(status); index++)
-	{
-		((char *)&status)[index] = 0;
-	}
-	for (index = 0; index < (short)sizeof(control); index++)
-	{
-		((char *)&control)[index] = 0;
+		p[i] = 0;
 	}
 	control.cntrlParam.ioCRefNum = kSonyRefNum;
-	control.cntrlParam.ioVRefNum = gDrive;
+	control.cntrlParam.ioVRefNum = drive;
 	control.cntrlParam.csCode = kDriveStatus;
 	if (PBStatusSync(&control) != noErr)
 	{
-		Say("The Sony driver gives no status for ");
-		SayText(gDriveName);
-		Say(". Nothing was written.\n");
-		return false;
+		return 0;
 	}
 	BlockMoveData(control.cntrlParam.csParam, &status, sizeof(status));
-	gTwoSided = status.twoSideFmt != 0;
+	return status.diskInPlace;
+}
 
-	for (index = 1; index < 100 && !found; index++)
+// Waits for a disk that isn't mounted in a floppy disk drive, and takes that
+// drive. A disk put in while MOOFWrite runs isn't mounted: the system mounts a
+// disk when GetNextEvent returns its disk-inserted event (Inside Macintosh
+// II-86), and neither MOOFWrite nor ModalDialog (I-416) asks for one; its
+// event is thrown away. A key or a click gives up.
+static Boolean WaitForDisk(void)
+{
+	short			drives[kMaxDrives];
+	short			count = 0;
+	DriveElement	*q;
+	EventRecord		event;
+	short			i;
+
+	for (q = *(DriveElement **)kLMDrvQHead; q && count < kMaxDrives; q = q->next)
+	{
+		if (q->refNum == kSonyRefNum)
+		{
+			drives[count] = q->number;
+			count++;
+		}
+	}
+	if (count == 0)
+	{
+		Say("No floppy disk drive. Nothing was written.\n");
+		return false;
+	}
+	ScreenText("Put the disk to write in a drive: it won't be mounted, and needn't be\n");
+	ScreenText("formatted. A key or a click quits.\n");
+	FlushEvents(keyDownMask | autoKeyMask | mDownMask, 0);
+	for (;;)
+	{
+		SystemTask();
+		if (GetNextEvent(everyEvent & ~diskMask, &event))
+		{
+			if (event.what == updateEvt && (WindowPtr)event.message == gWindow)
+			{
+				BeginUpdate(gWindow);
+				DrawScreen();
+				EndUpdate(gWindow);
+			}
+			else if (event.what == keyDown || event.what == mouseDown)
+			{
+				Say("Quit: nothing was written.\n");
+				return false;
+			}
+		}
+		for (i = 0; i < count; i++)
+		{
+			short	inPlace = DiskInPlace(drives[i]);
+
+			if (inPlace > 0 && inPlace < 8 && !IsMounted(drives[i]))
+			{
+				gDrive = drives[i];
+				FlushEvents(diskMask, 0);
+				return true;
+			}
+		}
+	}
+}
+
+// Whether a volume of drive number drive is mounted
+static Boolean IsMounted(short drive)
+{
+	HParamBlockRec	pb;
+	short			index;
+
+	for (index = 1; index < 100; index++)
 	{
 		char	*p = (char *)&pb;
 		short	i;
@@ -1703,91 +1741,31 @@ static Boolean FindTarget(void)
 		{
 			p[i] = 0;
 		}
-		pb.volumeParam.ioNamePtr = name;
 		pb.volumeParam.ioVolIndex = index;
 		if (PBHGetVInfoSync(&pb) != noErr)
 		{
-			break;
+			return false;
 		}
-		if (pb.volumeParam.ioVDrvInfo == gDrive && pb.volumeParam.ioVDRefNum == kSonyRefNum)
+		if (pb.volumeParam.ioVDrvInfo == drive && pb.volumeParam.ioVDRefNum == kSonyRefNum)
 		{
-			found = true;
+			return true;
 		}
 	}
-	if (!found)
-	{
-		Say("The disk in ");
-		SayText(gDriveName);
-		Say(" isn't mounted. Nothing was written.\n");
-		return false;
-	}
-	if (name[0] != kScratch[0])
-	{
-		found = false;
-	}
-	for (index = 1; found && index <= name[0]; index++)
-	{
-		if (name[index] != kScratch[index])
-		{
-			found = false;
-		}
-	}
-	if (!found)
-	{
-		Say("The disk in ");
-		SayText(gDriveName);
-		Say(" is \"");
-		SayText(name);
-		Say("\", not \"Scratch\". Nothing was written.\n");
-		return false;
-	}
-	if (pb.volumeParam.ioVAtrb & 0x0080)
-	{
-		Say("The disk \"Scratch\" is locked. Nothing was written.\n");
-		return false;
-	}
-	gScratchVRef = pb.volumeParam.ioVRefNum;
-	return true;
+	return false;
 }
 
 // The alert: Cancel is item 1, the default
 static Boolean Confirm(void)
 {
-	static const unsigned char	kScratch[] = "\pScratch";
-	short						item;
+	short	item;
 
-	ParamText(kScratch, gMoofName, gDriveName, NULL);
+	ParamText((ConstStringPtr)"\p", gMoofName, gDriveName, NULL);
 	InitCursor();
 	// No click or key from before the alert counts as an answer
 	FlushEvents(mDownMask | mUpMask | keyDownMask | autoKeyMask, 0);
 	item = CautionAlert(kConfirmAlert, NULL);
 	DrawScreen();
 	return item == kConfirmWrite;
-}
-
-// Takes "Scratch" out of the File Manager's hands, the disk staying in the drive
-static Boolean Unmount(void)
-{
-	ParamBlockRec	pb;
-	char			*p = (char *)&pb;
-	short			i;
-	OSErr			err;
-
-	(void)FlushVol(NULL, gScratchVRef);
-	for (i = 0; i < (short)sizeof(pb); i++)
-	{
-		p[i] = 0;
-	}
-	pb.volumeParam.ioVRefNum = gScratchVRef;
-	err = PBUnmountVol(&pb);
-	if (err != noErr)
-	{
-		Say("Can't unmount \"Scratch\" (error ");
-		SayDecimal(err);
-		Say("): is a file open on it? Nothing was written.\n");
-		return false;
-	}
-	return true;
 }
 
 // Ejects the disk of the drive, given by its drive number
@@ -1967,9 +1945,9 @@ static Boolean WaitSense(short reg, Boolean value, unsigned long clocks)
 	return true;
 }
 
-// Enables the drive of "Scratch" and checks it: there, with a disk, double-sided
-// (an 800K drive or a SuperDrive, which keep their own speed), not locked;
-// then turns its motor on if it is off, and waits for /READY.
+// Enables the drive and checks it: there, with a disk, double-sided (an 800K
+// drive or a SuperDrive, which keep their own speed), not locked; then turns
+// its motor on if it is off, and waits for /READY.
 static Boolean StartDrive(void)
 {
 	unsigned char	status;
@@ -2108,16 +2086,54 @@ static Boolean SeekTo(short track)
 	return true;
 }
 
-// Reads an address field: is it this track, on side 0?
-static Boolean CheckTrack(void)
+// Reads an address field: 1 if it is of this track on side 0, -1 if not, 0
+// if there is none (a blank disk, or one formatted for another drive)
+static short CheckTrack(void)
 {
 	unsigned char	fields[5];
 
 	if (FindAddress(gQ6L, fields, 2000) != 0)
 	{
-		return false;
+		return 0;
 	}
-	return gDecode[fields[0]] == (gTrack & 63) && gDecode[fields[2]] == (gTrack >> 6);
+	if (gDecode[fields[0]] == (gTrack & 63) && gDecode[fields[2]] == (gTrack >> 6))
+	{
+		return 1;
+	}
+	return -1;
+}
+
+// The time of a turn from /TACH, 60 pulses a turn (ERS 669-0452-A,
+// 3.2.4.11): from an edge to the 120th edge after it. A half pulse is 1.3 ms
+// at most (394 rpm).
+static Boolean MeasureTach(void)
+{
+	unsigned long	start = 0;
+	unsigned long	last;
+	Boolean			level;
+	short			edges;
+
+	gReport.tachVia = 0;
+	SelectRegister(kRegTach);
+	level = (ReadStatus() & 0x80) != 0;
+	for (edges = -1; edges < 120; edges++)
+	{
+		last = Elapse(0);
+		while (((ReadStatus() & 0x80) != 0) == level)
+		{
+			if (Elapse(0) - last > 20 * kViaMs)
+			{
+				return false;
+			}
+		}
+		level = !level;
+		if (edges < 0)
+		{
+			start = Elapse(0);
+		}
+	}
+	gReport.tachVia = Elapse(0) - start;
+	return true;
 }
 
 // The time of a turn, between two passes of an address field, and the time
@@ -2183,6 +2199,17 @@ static Boolean MeasureTurn(void)
 	return gReport.cells > 0;
 }
 
+// The turn from /TACH alone, on a track without address fields. Not in the
+// emulator mode, which needs data fields.
+static Boolean TurnFromTach(void)
+{
+	gReport.turnVia = gReport.tachVia;
+	gReport.timeCells = gReport.turnVia * 5 / 8;
+	gReport.dataCells = 0;
+	gReport.cells = gCellsFromData ? 0 : gReport.timeCells;
+	return gReport.cells > 0;
+}
+
 // The work on a track, interrupts masked, timer 2 borrowed
 static long TrackWork(void)
 {
@@ -2200,9 +2227,12 @@ static long TrackWork(void)
 	}
 	if (gSide == 0)
 	{
+		short	check;
+
 		SelectRegister(kRegReadHead0);
 		WaitClocks(kViaMs);
-		if (!CheckTrack())
+		check = CheckTrack();
+		if (check < 0)
 		{
 			gCalibrated = false;
 			if (!SeekTo(gTrack))
@@ -2211,13 +2241,21 @@ static long TrackWork(void)
 			}
 			SelectRegister(kRegReadHead0);
 			WaitClocks(kViaMs);
-			if (!CheckTrack())
+			check = CheckTrack();
+			if (check < 0)
 			{
 				gReport.result = kWrongTrack;
 				return 0;
 			}
 		}
-		if (!MeasureTurn())
+		if (!MeasureTach())
+		{
+			gReport.result = kNoTurn;
+			return 0;
+		}
+		SelectRegister(kRegReadHead0);
+		WaitClocks(kViaMs);
+		if (check > 0 ? !MeasureTurn() : !TurnFromTach())
 		{
 			gReport.result = kNoTurn;
 			return 0;
@@ -2412,7 +2450,6 @@ static void AddDriveNotes(void)
 }
 
 // One line in the results, a shorter one on the screen
-// One line in the results, a shorter one on the screen
 static void ReportTrack(void)
 {
 	TrackReport	*r = &gReport;
@@ -2456,7 +2493,14 @@ static void ReportTrack(void)
 	AddDecimal(r->timeCells);
 	AddText(" cells (");
 	AddDecimal(r->dataCells);
-	AddText(" by the data fields), ");
+	AddText(" by the data fields");
+	if (r->tachVia > 0)
+	{
+		AddText("; ");
+		AddDecimal(r->tachVia);
+		AddText(" VIA clocks by /TACH");
+	}
+	AddText("), ");
 	AddSigned(r->cells - gPlan->bits);
 	AddText("; start at bit ");
 	AddDecimal(r->start);
@@ -2761,27 +2805,17 @@ int main(void)
 	Say(" bits at most\n");
 	SaveText();
 
-	if (!FindTarget())
+	if (!WaitForDisk() || !FindDrive())
 	{
 		goto done;
 	}
-	Say("\"Scratch\" is in ");
+	Say("A disk is in ");
 	SayText(gDriveName);
-	if (gSides == 2)
-	{
-		Say(": both sides are written\n");
-	}
-	else
-	{
-		Say(gTwoSided ? ": a two-sided disk, only side 0 is written\n" : ": a single-sided disk\n");
-	}
+	Say(gSides == 2 ? ": both sides are written\n" : ": side 0 is written, side 1 is left as it is\n");
 	if (!Confirm())
 	{
-		Say("Cancelled: nothing was written.\n");
-		goto done;
-	}
-	if (!Unmount())
-	{
+		Say("Cancelled: nothing was written. Ejecting the disk.\n");
+		EjectDisk();
 		goto done;
 	}
 	Say(gSides == 2 ? "Writing: about 4 minutes. Don't touch the mouse or keyboard.\n"
