@@ -33,7 +33,7 @@
 #include <Events.h>
 #include <Traps.h>
 
-#define VERSION "3"
+#define VERSION "4"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -132,20 +132,22 @@ extern int st_peek(volatile uint8_t *addr);
 extern void st_spin(uint32_t loops);
 extern uint32_t st_fnv(const uint8_t *p, uint32_t n);
 
-struct t1_args
+struct restart_args
 {
-	volatile uint8_t *via;	/* 0 */
-	uint8_t *buf;			/* 4 */
-	uint16_t loops;			/* 8: loop count - 1 */
-	uint16_t spin;			/* 10 */
-	uint8_t hi1, lo, hi2;	/* 12, 13, 14: timer 2 at the end */
+	volatile uint8_t *timer;	/* 0: the timer's counter low, less $800 */
+	uint8_t *buf;				/* 4 */
+	uint16_t loops;				/* 8: loop count - 1 */
+	uint16_t spin;				/* 10 */
+	uint8_t hi1, lo, hi2;		/* 12, 13, 14: the reference at the end */
 	uint8_t pad;
+	volatile uint8_t *ref;		/* 16: the reference's counter low, less $800 */
 };
-_Static_assert(offsetof(struct t1_args, spin) == 10, "t1_args layout");
-_Static_assert(offsetof(struct t1_args, hi1) == 12, "t1_args layout");
+_Static_assert(offsetof(struct restart_args, spin) == 10, "restart_args layout");
+_Static_assert(offsetof(struct restart_args, hi1) == 12, "restart_args layout");
+_Static_assert(offsetof(struct restart_args, ref) == 16, "restart_args layout");
 
-extern void st_t1restart(struct t1_args *args);
-extern void st_t1read(struct t1_args *args);
+extern void st_restart(struct restart_args *args);
+extern void st_readback(struct restart_args *args);
 
 static volatile uint8_t *via;
 static uint8_t viaIER;
@@ -1409,36 +1411,42 @@ static bool SupervisorMode(void)
  * The Surgeon's check times the intervals between disk marks with VIA timer
  * 1: at each mark it reads the high byte, then the low byte, and restarts the
  * timer by writing the high byte. The time from the read to the restart is
- * not counted. This measures it, with timer 2 as the reference: a loop of
- * that same code, run for a short and a long count. The loop time, by timer
- * 2, less the time timer 1 reads in a loop, is the time lost at a restart.
- * Both are differences of the two runs, which start at the same point of the
- * frame: the loops the long run adds come later, where the video takes more
- * of the RAM.
- * It includes the CPU's time and how the VIA counts around a restart.
+ * not counted. This measures it, for timer 1 and for timer 2, with the other
+ * timer as the reference: a loop of that same code, run for a short and a
+ * long count. The loop time, by the reference, less the time the timer reads
+ * in a loop, is the time lost at a restart. It includes the CPU's time and
+ * how the VIA counts around a restart. Both are differences of the two runs,
+ * which start at the same point of the frame: the loops the long run adds
+ * come later, where the video takes more of the RAM.
  */
-enum { T1_SHORT = 8, T1_LONG = 40, T1_REPEATS = 7, T1_READS = 16 };
+enum { RS_SHORT = 8, RS_LONG = 40, RS_REPEATS = 7, RS_READS = 16 };
 
-struct t1_run
+struct restart_run
 {
-	uint32_t timer2;	/* ticks of the whole run */
-	uint32_t timer1;	/* the sum of timer 1's readings */
+	uint32_t ref;		/* ticks of the whole run */
+	uint32_t timer;		/* the sum of the timer's readings */
 	int wraps;			/* readings off by 256: the low byte wrapped between the two reads */
 };
 
-static struct t1_run T1Run(int loops, uint16_t spin)
+/* Where $800 is the counter low of timer 1 or 2 */
+static volatile uint8_t *TimerBase(int timer)
 {
-	uint16_t v[T1_LONG];
-	struct t1_args a = {via, ioBuf, loops - 1, spin};
-	struct t1_run r = {0, 0, 0};
+	return timer == 1 ? via : via + (VIA_T2CL - VIA_T1CL);
+}
+
+static struct restart_run RestartRun(int timer, int loops, uint16_t spin)
+{
+	uint16_t v[RS_LONG];
+	struct restart_args a = {TimerBase(timer), ioBuf, loops - 1, spin, 0, 0, 0, 0, TimerBase(3 - timer)};
+	struct restart_run r = {0, 0, 0};
 
 	WindowBegin();
-	st_t1restart(&a);
-	r.timer2 = 0xFFFF - Count(a.hi1, a.lo, a.hi2);
-	windowUsed += r.timer2;
+	st_restart(&a);
+	r.ref = 0xFFFF - Count(a.hi1, a.lo, a.hi2);
+	windowUsed += r.ref;
 	WindowEnd();
 
-	uint32_t sorted[T1_LONG];
+	uint32_t sorted[RS_LONG];
 	for (int i = 0; i < loops; i++)
 	{
 		v[i] = 0xFFFF - (((uint16_t)ioBuf[2 * i] << 8) | ioBuf[2 * i + 1]);
@@ -1459,7 +1467,7 @@ static struct t1_run T1Run(int loops, uint16_t spin)
 			x -= 256;
 			r.wraps++;
 		}
-		r.timer1 += x;
+		r.timer += x;
 	}
 	return r;
 }
@@ -1476,61 +1484,54 @@ static const char *Fmt100s(int32_t v)
 	return b;
 }
 
-static void MeasureTimer1Restart(void)
+static void MeasureRestartLoss(int timer)
 {
 	static const uint16_t spins[] = {20, 80, 200};
 
-	out("\n6. VIA timer 1 restarted as The Surgeon's check does it, latch $FFFF:\n"
-		"VIA ticks per loop by timer 2, read by timer 1, and lost at each restart\n"
-		"(also in CPU clocks); medians of %d, wraps over all\n", T1_REPEATS);
-	if (!Timer1Free())
-	{
-		out("Timer 1 in use: skipped\n");
-		return;
-	}
-	uint8_t latchLo = via[VIA_T1LL], latchHi = via[VIA_T1LH];
-	via[VIA_T1LL] = 0xFF;
-
-	out("                      loop  timer 1     lost lost clk  wraps\n");
 	for (unsigned si = 0; si < sizeof(spins) / sizeof(spins[0]); si++)
 	{
-		uint32_t loop[T1_REPEATS], read[T1_REPEATS], lost[T1_REPEATS];
+		uint32_t loop[RS_REPEATS], read[RS_REPEATS], lost[RS_REPEATS];
 		int wraps = 0;
-		for (int r = 0; r < T1_REPEATS; r++)
+		for (int r = 0; r < RS_REPEATS; r++)
 		{
-			struct t1_run s = T1Run(T1_SHORT, spins[si]);
-			struct t1_run l = T1Run(T1_LONG, spins[si]);
-			loop[r] = (l.timer2 - s.timer2) * 100 / (T1_LONG - T1_SHORT);
-			read[r] = (l.timer1 - s.timer1) * 100 / (T1_LONG - T1_SHORT);
+			struct restart_run s = RestartRun(timer, RS_SHORT, spins[si]);
+			struct restart_run l = RestartRun(timer, RS_LONG, spins[si]);
+			loop[r] = (l.ref - s.ref) * 100 / (RS_LONG - RS_SHORT);
+			read[r] = (l.timer - s.timer) * 100 / (RS_LONG - RS_SHORT);
 			/* Offset, to sort signed values */
 			lost[r] = 1000000 + loop[r] - read[r];
 			wraps += s.wraps + l.wraps;
 		}
-		Sort32(loop, T1_REPEATS);
-		Sort32(read, T1_REPEATS);
-		Sort32(lost, T1_REPEATS);
-		int32_t lost100 = (int32_t)lost[T1_REPEATS / 2] - 1000000;
+		Sort32(loop, RS_REPEATS);
+		Sort32(read, RS_REPEATS);
+		Sort32(lost, RS_REPEATS);
+		int32_t lost100 = (int32_t)lost[RS_REPEATS / 2] - 1000000;
 		char name[24];
-		sprintf(name, "spin %u", spins[si]);
-		out("%-20s%8s %8s %8s %8s %6d\n", name, Fmt100s(loop[T1_REPEATS / 2]), Fmt100s(read[T1_REPEATS / 2]),
+		sprintf(name, "T%d spin %u", timer, spins[si]);
+		out("%-20s%8s %8s %8s %8s %6d\n", name, Fmt100s(loop[RS_REPEATS / 2]), Fmt100s(read[RS_REPEATS / 2]),
 				Fmt100s(lost100), Fmt100s(lost100 * 10), wraps);
 	}
+}
 
-	/* The low byte right after a restart */
-	struct t1_args a = {via, ioBuf, T1_READS - 1, 0};
-	uint16_t sr = DisableIRQ();
-	st_t1read(&a);
-	RestoreIRQ(sr);
-	out("Low byte read right after a restart, x%d each\n", T1_READS);
+/* The low byte right after a restart */
+static void MeasureReadback(int timer)
+{
 	static const char *const after[] = {"no nop", "1 nop", "2 nops"};
+	struct restart_args a = {TimerBase(timer), ioBuf, RS_READS - 1, 0};
+
+	uint16_t sr = DisableIRQ();
+	st_readback(&a);
+	RestoreIRQ(sr);
 	for (int n = 0; n < 3; n++)
 	{
 		int count[256] = {0};
-		for (int i = 0; i < T1_READS; i++)
+		for (int i = 0; i < RS_READS; i++)
 		{
 			count[ioBuf[3 * i + n]]++;
 		}
-		out("%-20s", after[n]);
+		char name[24];
+		sprintf(name, "T%d %s", timer, after[n]);
+		out("%-20s", name);
 		for (int x = 255; x >= 0; x--)
 		{
 			if (count[x])
@@ -1540,6 +1541,32 @@ static void MeasureTimer1Restart(void)
 		}
 		out("\n");
 	}
+}
+
+static void MeasureTimerRestarts(void)
+{
+	out("\n6. VIA timers restarted as The Surgeon's check does it, latch $FFFF:\n"
+		"VIA ticks per loop by the other timer, read by the timer, and lost at each\n"
+		"restart (also in CPU clocks); medians of %d, wraps over all\n", RS_REPEATS);
+	if (!Timer1Free())
+	{
+		out("Timer 1 in use: skipped\n");
+		return;
+	}
+	uint8_t latchLo = via[VIA_T1LL], latchHi = via[VIA_T1LH];
+
+	out("                      loop    timer     lost lost clk  wraps\n");
+	MeasureRestartLoss(1);
+	MeasureRestartLoss(2);
+
+	out("Low byte read right after a restart, x%d each\n", RS_READS);
+	MeasureReadback(1);
+	uint16_t sr = DisableIRQ();
+	BorrowTimer();
+	MeasureReadback(2);
+	windowUsed = RS_READS * 16;
+	ReturnTimer();
+	RestoreIRQ(sr);
 
 	via[VIA_T1LL] = latchLo;
 	via[VIA_T1LH] = latchHi;
@@ -1636,7 +1663,7 @@ void SETimingSections(void)
 		Timer1Stop();
 		timer1Started = false;
 	}
-	MeasureTimer1Restart();
+	MeasureTimerRestarts();
 
 	out("\nTimer overhead %u, stamp %lu ticks, missed VBLs %lu, bus errors %lu, disturbed %lu, %lu s\n", t0,
 			(unsigned long)stampCost, (unsigned long)vblMisses, (unsigned long)faults,

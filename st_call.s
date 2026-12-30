@@ -117,50 +117,56 @@ st_fnv:
 	movem.l	(%sp)+,%d2-%d4
 	rts
 
-| void st_t1restart(struct t1_args *args)
+| void st_restart(struct restart_args *args)
 |
-| The restart of VIA timer 1 as The Surgeon's check does it, with timer 2 as
-| the reference: timer 2 started at $FFFF, then n x (restart timer 1, spin,
-| read timer 1 high then low into the buffer), then timer 2 read high, low,
-| high. Interrupts masked, timer 1's latch low already $FF.
+| The restart of a VIA timer as The Surgeon's check does it, with the other
+| timer as the reference: the reference started at $FFFF, then n x (restart
+| the timer, spin, read it high then low into the buffer), then the
+| reference read high, low, high. a1 and a2 are placed so that $800 and $A00
+| from them are the low and high counter of the timer and of the reference.
+| Interrupts masked. Both latches low are set to $FF first.
 
-	.globl	st_t1restart
-st_t1restart:
+	.globl	st_restart
+st_restart:
 	move.l	4(%sp),%a0
 	movem.l	%d2-%d6/%a2-%a3,-(%sp)
 	move.l	(%a0),%a1
 	move.l	4(%a0),%a3
 	move.w	8(%a0),%d4
 	move.w	10(%a0),%d5
-	move.b	#-1,0x1000(%a1)
-	move.b	#-1,0x1200(%a1)
+	move.l	16(%a0),%a2
+	move.b	#-1,0x0800(%a1)
+	move.b	#-1,0x0800(%a2)
+	move.b	#-1,0x0A00(%a2)
 1:	move.b	#-1,0x0A00(%a1)
 	move.w	%d5,%d0
 2:	dbf	%d0,2b
 	move.b	0x0A00(%a1),(%a3)+
 	move.b	0x0800(%a1),(%a3)+
 	dbf	%d4,1b
-	move.b	0x1200(%a1),%d2
-	move.b	0x1000(%a1),%d3
-	move.b	0x1200(%a1),%d6
+	move.b	0x0A00(%a2),%d2
+	move.b	0x0800(%a2),%d3
+	move.b	0x0A00(%a2),%d6
 	move.b	%d2,12(%a0)
 	move.b	%d3,13(%a0)
 	move.b	%d6,14(%a0)
 	movem.l	(%sp)+,%d2-%d6/%a2-%a3
 	rts
 
-| void st_t1read(struct t1_args *args)
+| void st_readback(struct restart_args *args)
 |
-| n x (restart timer 1, read its low byte; restart, nop, read; restart, 2 nops,
-| read), the three low bytes into the buffer
+| n x (restart the timer, read its low byte; restart, nop, read; restart,
+| 2 nops, read), the three low bytes into the buffer; the latch low is set
+| to $FF first
 
-	.globl	st_t1read
-st_t1read:
+	.globl	st_readback
+st_readback:
 	move.l	4(%sp),%a0
 	movem.l	%d4/%a3,-(%sp)
 	move.l	(%a0),%a1
 	move.l	4(%a0),%a3
 	move.w	8(%a0),%d4
+	move.b	#-1,0x0800(%a1)
 1:	move.b	#-1,0x0A00(%a1)
 	move.b	0x0800(%a1),(%a3)+
 	move.b	#-1,0x0A00(%a1)
