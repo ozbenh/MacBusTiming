@@ -163,3 +163,49 @@ does, and takes each section's real time from the clock chip (Ticks stop while i
 Each run writes a new file, "IWMCheck v3 Results N", one line per sample: the configuration, the track
 and sector nibbles, the index (0 to 3) of the first anchor read with D7 set, the 4 anchor bytes, what the
 accesses read (`-` if nothing) and the 8 bytes read after. A run takes about 9 minutes on an SE.
+
+## MOOFWrite
+
+`MOOFWrite.bin`, for the Plus, SE, SE FDHD and Classic: writes the tracks of `IWMCheck3.moof` bit for
+bit onto a real floppy in the internal drive, so that IWMCheck v3 can run on a Sony drive instead of a
+floppy emulator. The image is single-sided: only side 0 is written. It needs an 800K drive or a
+SuperDrive, which keep their own speed in each zone; a 400K drive, whose speed the Mac sets, is
+refused (its /SINGLE SIDE sense register, SEL=0 CA2=1 CA1=1 CA0=0, reads 0).
+
+It drives the IWM and the drive itself, from the IWM specification rev 19, the 800K drive ERS
+(699-0321, 669-0452-A) and Inside Macintosh III; it doesn't call the Sony driver. For each track, with
+interrupts masked: it enables the internal drive, turns the motor on if it is off and waits for
+/READY, recalibrates to track 0 the first time (step out until /TK0) and steps in one track at a
+time, reads an address field to check the track, and times a turn with VIA timer 2 (two passes of an
+address field). It then writes the MOOF track in one go through the IWM write state (Q7H with the
+first byte, then each byte when the handshake register says the buffer is empty; an underrun stops
+it), starting in the track's largest sync gap, and reads the track back for a turn and a sector to
+compare each sector's address and data field nibbles with the image's.
+
+A turn of a real drive holds turn time / 2 us cells, not the MOOF track's bit count. The sectors are
+written as they are; when the two differ by more than 40 bits, 10-bit sync groups are added to or
+taken out of the gaps between sectors, in turn. The write always ends 48 bits past its start, over
+the first bits again, so the largest gap takes what is left (under 40 bits). Track 42 (the v2
+Illusions pattern) is 65200 bits, about 3000 more than a turn of zone 2 at nominal speed holds, even
+with the gaps cut: one of its sectors is overwritten, and the log says which. The others fit with a
+drive within about 2 % of nominal speed.
+
+Safety: it writes only if the floppy in the internal drive (on an SE, the lower one) is a mounted
+volume named exactly "Scratch", not locked, and no other floppy is in a drive; then it asks, with
+Cancel as the default button. It flushes and unmounts "Scratch", and before each track checks the
+drive's sense registers: drive connected, disk in, double-sided drive, not write-protected. It never
+writes the IWM mode register: it reads the mode in the status register and stops unless it is
+asynchronous with a drive enabled. Bus errors are caught; after each track it puts back VIA PA4 (SE
+drive select) and PA5 (SEL), the IWM's read state and VIA timer 2. At the end it steps the head back to
+track 0, turns the motor off, disables the drive and ejects the disk.
+
+Each run writes "MOOFWrite Log N" next to it: one line per track (the turn in VIA clocks and cells,
+gap groups added or removed, bytes written and their time, sectors read back the same). The image is
+`IWMCheck3.moof` next to the program, or one picked in a dialog. It takes about 45 s to check the image
+and 100 s to write the disk on an SE (110 s on a Plus).
+
+In Snow, a track keeps its length in bits and a bit takes 16 or 16.5 (17 on the Plus) CPU clocks by
+zone, while the IWM writes 16-clock cells: a file named "MOOFWrite Snow" next to the program makes it
+take the cells of a turn from the timing of the data fields instead. With a Scratch disk whose tracks
+have the image's lengths, all 80 tracks come out the same bits as the image (rotated) on the Plus, SE,
+SE FDHD and Classic, and IWMCheck v3 gives the same sections on the written disk as on the image.

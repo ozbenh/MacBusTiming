@@ -7,7 +7,7 @@ LDFLAGS=-lRetroConsole
 RINCLUDES=$(RETRO68)/m68k-apple-macos/RIncludes
 REZFLAGS=-I$(RINCLUDES)
 
-all: BusTiming.bin LC475Check.bin IWMCheck.bin IWMCheck2.bin IWMCheck3.bin BusTiming-1.4MB.img
+all: BusTiming.bin LC475Check.bin IWMCheck.bin IWMCheck2.bin IWMCheck3.bin MOOFWrite.bin BusTiming-1.4MB.img
 
 BusTiming.bin: BusTiming.code.bin
 	$(REZ) $(REZFLAGS) \
@@ -102,6 +102,23 @@ iwmcheck3.o: iwmcheck3.c
 iwm3_call.o: iwm3_call.s
 	$(CC) -c $< -o $@
 
+MOOFWrite.bin: MOOFWrite.code.bin moofwrite.r
+	$(REZ) $(REZFLAGS) \
+		--copy "MOOFWrite.code.bin" \
+		moofwrite.r "$(RINCLUDES)/Retro68APPL.r" \
+		-t "APPL" -c "????" \
+		-o MOOFWrite.bin --cc "._MOOFWrite.ad" --cc MOOFWrite.dsk
+	python3 macbin2.py MOOFWrite.bin
+
+MOOFWrite.code.bin: moofwrite.o mw_call.o
+	$(RETRO68)/bin/m68k-apple-macos-g++ $^ -o $@
+
+moofwrite.o: moofwrite.c
+	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -c $< -o $@
+
+mw_call.o: mw_call.s
+	$(CC) -c $< -o $@
+
 .PHONY: clean
 clean:
-	rm -f IWMCheck.bin IWMCheck.code.bin IWMCheck.code.bin.gdb IWMCheck.ad ._IWMCheck.ad IWMCheck.dsk IWMCheck2.bin IWMCheck2.code.bin IWMCheck2.code.bin.gdb IWMCheck2.ad ._IWMCheck2.ad IWMCheck2.dsk IWMCheck3.bin IWMCheck3.code.bin IWMCheck3.code.bin.gdb IWMCheck3.ad ._IWMCheck3.ad IWMCheck3.dsk LC475Check.bin LC475Check.code.bin LC475Check.code.bin.gdb LC475Check.ad ._LC475Check.ad LC475Check.dsk BusTiming-1.4MB.img BusTiming.bin BusTiming.code.bin BusTiming.code.bin.gdb *.o BusTiming.ad ._BusTiming.ad BusTiming.dsk
+	rm -f IWMCheck.bin IWMCheck.code.bin IWMCheck.code.bin.gdb IWMCheck.ad ._IWMCheck.ad IWMCheck.dsk IWMCheck2.bin IWMCheck2.code.bin IWMCheck2.code.bin.gdb IWMCheck2.ad ._IWMCheck2.ad IWMCheck2.dsk IWMCheck3.bin IWMCheck3.code.bin IWMCheck3.code.bin.gdb IWMCheck3.ad ._IWMCheck3.ad IWMCheck3.dsk MOOFWrite.bin MOOFWrite.code.bin MOOFWrite.code.bin.gdb MOOFWrite.ad ._MOOFWrite.ad MOOFWrite.dsk LC475Check.bin LC475Check.code.bin LC475Check.code.bin.gdb LC475Check.ad ._LC475Check.ad LC475Check.dsk BusTiming-1.4MB.img BusTiming.bin BusTiming.code.bin BusTiming.code.bin.gdb *.o BusTiming.ad ._BusTiming.ad BusTiming.dsk
