@@ -44,7 +44,7 @@
 #include <TextUtils.h>
 #include <Windows.h>
 
-#define kVersion "4"
+#define kVersion "5"
 
 enum
 {
@@ -145,6 +145,7 @@ enum
 	kReadyWait = 2 * 783360L,
 	kReadyValid = 50 * 783L,
 	kSettleTurns = 25,
+	kGapNibbles = 4,
 	kStepWait = 600 * 783L
 };
 
@@ -244,6 +245,10 @@ typedef struct TrackReport
 	long	settleVia;
 	long	unsteady;
 	Boolean	retimed;
+	long	afterVia;
+	Boolean	moved;
+	short	gapDiffer;
+	Boolean	erased;
 	short	status;
 } TrackReport;
 
@@ -305,6 +310,7 @@ static Boolean	LoadTrack(short index);
 static short	SectorsOnTrack(short track);
 static short	SideValue(short index);
 static Boolean	ParseSector(short index, long *pos, long limit, long mark, TrackPlan *plan);
+static Boolean	IsDataMark(unsigned char nibble, long pos, long limit);
 static void		AddArea(TrackPlan *plan, long from, long end);
 static void		ParseTrack(short index, TrackPlan *plan);
 static Boolean	IsGroupAt(long pos);
@@ -332,6 +338,8 @@ static Boolean	WaitSense(short reg, Boolean value, unsigned long clocks);
 static Boolean	StartDrive(void);
 static Boolean	StartMotor(void);
 static void		SettleSpeed(void);
+static void		CheckSpeed(long before);
+static long		EraseSide(void);
 static Boolean	Step(void);
 static Boolean	Recalibrate(void);
 static Boolean	SeekTo(short track);
@@ -431,6 +439,8 @@ static TrackReport		gReport;
 static short			gHead;
 static Boolean			gCalibrated;
 static Boolean			gAgain;
+static Boolean			gErase;
+static long				gTachVia;
 static unsigned char	gSavedBufA;
 static long				gDataVia;
 static short			gDataFields;
@@ -1203,6 +1213,28 @@ static Boolean ParseSector(short index, long *pos, long limit, long mark, TrackP
 	return true;
 }
 
+// Whether nibble, then the two nibbles from pos on, are D5 AA AD
+static Boolean IsDataMark(unsigned char nibble, long pos, long limit)
+{
+	unsigned char	n[2];
+	long			at;
+	short			i;
+
+	if (nibble != 0xD5)
+	{
+		return false;
+	}
+	for (i = 0; i < 2; i++)
+	{
+		pos = NextNibble(gTrackBits, pos, limit, &n[i], &at);
+		if (pos < 0)
+		{
+			return false;
+		}
+	}
+	return n[0] == 0xAA && n[1] == 0xAD;
+}
+
 // Keeps a sync area between sectors if it is long enough to work with
 static void AddArea(TrackPlan *plan, long from, long end)
 {
@@ -1258,11 +1290,13 @@ static void ParseTrack(short index, TrackPlan *plan)
 			areaEnd = at + 8;
 			continue;
 		}
-		if (areaFrom >= 0)
+		// Not the sync between an address field and its data mark, which a
+		// sector that doesn't parse may leave to this loop
+		if (areaFrom >= 0 && !IsDataMark(last[2], pos, limit))
 		{
 			AddArea(plan, areaFrom, (at >= areaEnd + 2) ? areaEnd + 2 : areaEnd);
-			areaFrom = -1;
 		}
+		areaFrom = -1;
 		if (last[2] == 0xFF && at < plan->bits)
 		{
 			areaFrom = at;
@@ -2049,13 +2083,15 @@ static Boolean StartMotor(void)
 	return false;
 }
 
-// Times turns by /TACH until two in a row are within 0.05 %, kSettleTurns
-// at most. /READY comes before the speed is steady: on a real SE, a turn
-// timed right after a motor start came out up to 1.1 % long.
+// Times turns by /TACH until three in a row are within 0.05 % of each
+// other, kSettleTurns at most. /READY comes before the speed is steady: on a
+// real SE, a turn timed right after a motor start came out up to 1.1 % long,
+// and the first track of a zone 0.15 to 0.28 % short.
 static void SettleSpeed(void)
 {
 	unsigned long	start = Elapse(0);
 	long			last = 0;
+	short			steady = 0;
 	short			turns;
 
 	for (turns = 1; turns <= kSettleTurns; turns++)
@@ -2073,7 +2109,8 @@ static void SettleSpeed(void)
 		}
 		last = gReport.tachVia;
 		gReport.unsteady = diff;
-		if (turns > 1 && diff <= last / 2000)
+		steady = (turns > 1 && diff <= last / 2000) ? steady + 1 : 0;
+		if (steady == 2)
 		{
 			gReport.unsteady = 0;
 			break;
@@ -2284,9 +2321,14 @@ static long TrackWork(void)
 	{
 		return 0;
 	}
-	if (gReport.spinUps > 0)
+	// The drive changes its speed on the first track of a zone
+	if (gReport.spinUps > 0 || (gSide == 0 && gTrack % 16 == 0 && gTrack > 0))
 	{
 		SettleSpeed();
+	}
+	if (gErase)
+	{
+		return EraseSide();
 	}
 	if (gSide == 0)
 	{
@@ -2324,6 +2366,7 @@ static long TrackWork(void)
 			return 0;
 		}
 		gTurnVia = gReport.turnVia;
+		gTachVia = gReport.tachVia;
 		gTimeCells = gReport.timeCells;
 		gDataCells = gReport.dataCells;
 		gCells = gReport.cells;
@@ -2398,6 +2441,74 @@ static long TrackWork(void)
 	nibbles = gPlan->bits / 8 + 900;
 	gNibbleCount = (ReadNibbles(gQ6L, gNibbles, nibbles) == 0) ? nibbles : 0;
 	(void)Elapse(nibbles * 13);
+	CheckSpeed(gReport.tachVia > 0 ? gReport.tachVia : gTachVia);
+	return 0;
+}
+
+// A turn by /TACH after the write: if it is more than 0.1 % off the one
+// timed before, the disk turned at another speed while it was written
+static void CheckSpeed(long before)
+{
+	long	timed = gReport.tachVia;
+	long	diff;
+
+	if (before <= 0 || !MeasureTach())
+	{
+		gReport.tachVia = timed;
+		return;
+	}
+	gReport.afterVia = gReport.tachVia;
+	gReport.tachVia = timed;
+	diff = gReport.afterVia - before;
+	if (diff < 0)
+	{
+		diff = -diff;
+	}
+	gReport.moved = diff > before / 1000;
+}
+
+// Side 1 of a one-sided image: a turn and a byte of zeros, no flux
+// transitions, as on an unformatted side
+static long EraseSide(void)
+{
+	long	i;
+
+	gReport.erased = true;
+	gReport.bytes = (gCells + 8) / 8 + 1;
+	if (gCells <= 0 || gReport.bytes > gStreamSize)
+	{
+		gReport.result = kNoTurn;
+		return 0;
+	}
+	for (i = 0; i < gReport.bytes; i++)
+	{
+		gStream[i] = 0;
+	}
+	if (!Sense(kRegWriteProtect))
+	{
+		gReport.result = kLocked;
+		return 0;
+	}
+	if (!WaitSense(kRegReady, false, kReadyWait))
+	{
+		gReport.result = kNotReady;
+		return 0;
+	}
+	SelectRegister(kRegReadHead1);
+	WaitClocks(kViaMs / 4);
+	switch (WriteTrack(gIwm, gStream, gReport.bytes, &gReport.written))
+	{
+		case 1:
+			gReport.result = kUnderrun;
+			break;
+		case 2:
+			gReport.result = kWriteRefused;
+			break;
+		case 3:
+			gReport.result = kStuck;
+			break;
+	}
+	WaitClocks(kViaMs);
 	return 0;
 }
 
@@ -2496,6 +2607,18 @@ static void VerifyTrack(void)
 			same[i] = true;
 			gReport.verified++;
 			p = q + kDataNibbles - 1;
+			// What follows the data field, where protections often are
+			if (q + kDataNibbles + kGapNibbles <= gNibbleCount)
+			{
+				FrameNibbles(gTrackBits, gPlan->end[i], kGapNibbles, expected);
+				for (k = 0; k < kGapNibbles && gNibbles[q + kDataNibbles + k] == expected[k]; k++)
+				{
+				}
+				if (k < kGapNibbles)
+				{
+					gReport.gapDiffer++;
+				}
+			}
 		}
 	}
 	gReport.differ = gPlan->sectors - gReport.verified;
@@ -2557,7 +2680,7 @@ static void ReportTrack(void)
 
 	AddText("T ");
 	AddDecimal(gTrack);
-	if (gSides == 2)
+	if (gSides == 2 || gErase)
 	{
 		AddText(" side ");
 		AddDecimal(gSide);
@@ -2567,7 +2690,7 @@ static void ReportTrack(void)
 	FormatDecimal(s, gTrack);
 	ScreenText("t");
 	ScreenText(s);
-	if (gSides == 2)
+	if (gSides == 2 || gErase)
 	{
 		ScreenText(gSide ? "/1 " : "/0 ");
 	}
@@ -2576,6 +2699,17 @@ static void ReportTrack(void)
 		ScreenText(" ");
 	}
 	ScreenText(kResultText[r->result]);
+	if (r->erased)
+	{
+		AddText(": erased, ");
+		AddDecimal(r->written);
+		AddText(" of ");
+		AddDecimal(r->bytes);
+		AddText(" bytes of zeros written");
+		AddDriveNotes();
+		ScreenText(r->result == kTrackOk ? ", erased\n" : "\n");
+		return;
+	}
 	if (r->bytes == 0 && r->turnVia == 0)
 	{
 		AddDriveNotes();
@@ -2647,6 +2781,22 @@ static void ReportTrack(void)
 		AddText(", ");
 		AddDecimal(r->differ);
 		AddText(" different or not found");
+	}
+	if (r->gapDiffer > 0)
+	{
+		AddText(", ");
+		AddDecimal(r->gapDiffer);
+		AddText(" with other nibbles in the 4 after the data field");
+	}
+	if (r->cells - gPlan->bits > gPlan->bits / 200 || gPlan->bits - r->cells > gPlan->bits / 200)
+	{
+		AddText("; the image's track is more than 0.5 % off this drive's turn");
+	}
+	if (r->afterVia > 0)
+	{
+		AddText("; ");
+		AddDecimal(r->afterVia);
+		AddText(r->moved ? " VIA clocks by /TACH after the write, more than 0.1 % off" : " VIA clocks by /TACH after the write");
 	}
 	AddDriveNotes();
 
@@ -2742,20 +2892,19 @@ static short WriteAll(void)
 	short			t;
 	Boolean			ok = true;
 	unsigned long	done = 0;
+	short			erased = 0;
 
 	gCalibrated = false;
 	for (t = 0; t < kTracks * 2 && ok; t++)
 	{
 		short	tries;
 
-		if ((t & 1) >= gSides)
-		{
-			continue;
-		}
+		// One-sided image: side 1 erased
+		gErase = (t & 1) && gSides == 1;
 		gTrack = t >> 1;
 		gSide = t & 1;
-		gPlan = &gPlans[t];
-		if (!LoadTrack(t))
+		gPlan = &gPlans[gErase ? t - 1 : t];
+		if (!gErase && !LoadTrack(t))
 		{
 			Say("Can't read the MOOF file.\n");
 			ok = false;
@@ -2799,13 +2948,17 @@ static short WriteAll(void)
 				VerifyTrack();
 			}
 			ReportTrack();
-			if (gReport.result != kTrackOk || gReport.differ == 0)
+			if (gReport.result != kTrackOk || (gReport.differ == 0 && !gReport.moved))
 			{
 				break;
 			}
 		}
 		gAgain = false;
-		if (gReport.written > 0)
+		if (gErase)
+		{
+			erased += gReport.result == kTrackOk;
+		}
+		else if (gReport.written > 0)
 		{
 			written++;
 			sectors += gPlan->sectors;
@@ -2833,6 +2986,13 @@ static short WriteAll(void)
 		SayDecimal(sectors);
 		Say(" sectors written read back the same.\n");
 	}
+	if (erased > 0)
+	{
+		Say("Side 1 erased on ");
+		SayDecimal(erased);
+		Say(" tracks.\n");
+	}
+	gErase = false;
 	return written;
 }
 
@@ -2985,7 +3145,7 @@ int main(void)
 	}
 	Say("A disk is in ");
 	SayText(gDriveName);
-	Say(gSides == 2 ? ": both sides are written\n" : ": side 0 is written, side 1 is left as it is\n");
+	Say(gSides == 2 ? ": both sides are written\n" : ": side 0 is written, side 1 is erased\n");
 	if (!Confirm())
 	{
 		Say("Cancelled: nothing was written. Ejecting the disk.\n");
@@ -2995,7 +3155,7 @@ int main(void)
 	Say(FindSonyTask() ? "The Disk Driver's VBL task is held off while writing.\n"
 		: "The Disk Driver's VBL task wasn't found: it may stop the motor between tracks.\n");
 	Say(gSides == 2 ? "Writing: about 4 minutes. Don't touch the mouse or keyboard.\n"
-		: "Writing: about 2 minutes. Don't touch the mouse or keyboard.\n");
+		: "Writing: about 3 minutes. Don't touch the mouse or keyboard.\n");
 	SaveText();
 
 	start = Now();

@@ -167,13 +167,14 @@ accesses read (`-` if nothing) and the 8 bytes read after. A run takes about 9 m
 ## MOOFWrite
 
 `MOOFWrite.bin`, for the Plus, SE, SE FDHD and Classic: writes the tracks of a MOOF image bit for bit
-onto a real floppy, so that IWMCheck v3, or a copy-protected title, runs from a Sony drive instead of a
-floppy emulator. It writes bitstream images of 400K (one side) and 800K (two sides) GCR disks with 2 us
-cells; it refuses MFM images, flux tracks and missing tracks. The image is picked in the standard file
-dialog (all file types are shown), which opens in the program's folder, where `IWMCheck3.moof` usually
-is. The image is checked first: header, CRC (if not 0), INFO, TMAP and TRKS, and each track's sectors.
-A track that isn't standard (not the zone's sector count, a sector that doesn't decode, or a sector
-twice) is listed, and written as it is.
+onto a real floppy, so that IWMCheck v3, or a copy-protected title, runs from a Sony drive instead of
+a floppy emulator. It writes bitstream images of 400K (one side) and 800K (two sides) GCR disks with 2
+us cells (for a 400K image, side 1 of the disk is erased, as on an unformatted side); it refuses MFM
+images, flux tracks and missing tracks. The image is picked in the standard file dialog (all file
+types are shown), which opens in the program's folder, where `IWMCheck3.moof` usually is. The image is
+checked first: header, CRC (if not 0), INFO, TMAP and TRKS, and each track's sectors. A track that
+isn't standard (not the zone's sector count, a sector that doesn't decode, or a sector twice) is
+listed, and written as it is.
 
 The disk to write is one that isn't mounted, in any floppy disk drive: MOOFWrite waits for it after
 checking the image, so it is put in while MOOFWrite runs (a key or a click quits instead). Such a disk
@@ -200,13 +201,18 @@ an address field, if the track has one, to check the track, and times a turn wit
 passes of one, which is then the turn used (side 1 uses side 0's turn, unless the motor started again
 in between). After turning the motor on, it waits 50 ms before it looks at /READY, which may still be
 low that long after the motor last went off, then up to 2 s for /READY (600 ms at most, ERS 3.4.4),
-and tries twice; it waits for /READY again just before the write. After a motor start it also times
-turns by /TACH until two in a row are within 0.05 % (25 turns at most): on a real SE, /READY came
-before the speed was steady, and a turn timed then was up to 1.1 % long. It then writes the track in
-one go through the IWM write state (Q7H with the first byte, then each byte when the handshake
-register says the buffer is empty; an underrun stops it), and reads the track back for a turn to
-compare each sector's address and data field nibbles with the image's. A track with a sector that
-doesn't read back the same is written once more, its turn timed again.
+and tries twice; it waits for /READY again just before the write. After a motor start, and on the
+first track of each zone, where the drive changes its speed, it also times turns by /TACH until three
+in a row are within 0.05 % of each other (25 turns at most): on a real SE, /READY came before the
+speed was steady, and a turn timed then was up to 1.1 % long; the first track of a zone was timed 0.15
+to 0.28 % short. It then writes the track in one go through the IWM write state (Q7H with the first
+byte, then each byte when the handshake register says the buffer is empty; an underrun stops it), and
+reads the track back for a turn to compare each sector's address and data field nibbles with the
+image's. A track with a sector that doesn't read back the same, or whose /TACH turn just after the
+write is more than 0.1 % off the one timed before it, is written once more, its turn timed again. The
+read back also compares the 4 nibbles after each data field, where protections often are; a difference
+there is only logged, as weak bits read differently each time. Side 1 of a 400K image's disk gets a
+turn of zero bytes, no flux transitions.
 
 While it writes, the Disk Driver's VBL task is held off. Every half second, that task turns the motor
 off once the driver's timeout is over, or else looks at each drive for a disk put in, and then
@@ -230,11 +236,12 @@ longer, the end of the write carries sync groups past the start. The write aims 
 its start, less 0.1 % of the turn, so that if the disk turns a little faster than when it was timed, a
 few old bits stay in the start's sync area instead of the write running over the next sector. A track
 without enough sync to take out is written whole, and its end runs over the bits after the start's
-sync; the log says how many. Every other bit, zero runs and odd patterns included, is written as in
-the image. Track 42 of `IWMCheck3.moof` (the v2 Illusions pattern) is 65200 bits, about 1650 more than
-a turn of zone 2 at nominal speed: 131 groups come out and the end runs about 230 bits over the next
-sector, whose address field is lost (so it is written twice). The other tracks fit with a drive within
-about 2 % of nominal speed.
+sync; the log says how many. The sync between an address field and its data mark is never taken, even
+in a sector that doesn't decode. Every other bit, zero runs and odd patterns included, is written as
+in the image. Track 42 of `IWMCheck3.moof` (the v2 Illusions pattern) is 65200 bits, about 1650 more
+than a turn of zone 2 at nominal speed: 131 groups come out and the end runs about 230 bits over the
+next sector, whose address field is lost (so it is written twice). The other tracks fit with a drive
+within about 2 % of nominal speed.
 
 Safety: it never writes a mounted disk; it asks first, naming the drive and the image, with Cancel as
 the default button (Cancel ejects the disk). Before each track it checks the drive's sense registers:
@@ -248,10 +255,12 @@ Each run writes "MOOFWrite Log N" next to it, one line per track: the bits in th
 VIA clocks and cells (and by /TACH), where the write starts and the length of that sync area, the sync
 groups taken out and where (bit positions in the image), the bits the end runs over, bytes written and
 their time, the sectors read back the same, whether the motor had to be started, how long /READY and a
-steady speed took, and the time since the track before. The log is kept in memory while writing and
-saved at the end, so that the pause between tracks stays short and the motor keeps turning. Checking
-the image takes about 45 s; writing takes about 100 s for one side on an SE and 4 minutes for two
-sides (a little more on a Plus).
+steady speed took, the /TACH turn after the write, whether the image's track is more than 0.5 % off
+the drive's turn (an 800K drive at its own speed can't give such a track its length), and the time
+since the track before. The log is kept in memory while writing and saved at the end, so that the
+pause between tracks stays short and the motor keeps turning. Checking the image takes about 45 s;
+writing takes about 2.5 minutes for a 400K image on an SE and 4 minutes for two sides (a little more
+on a Plus).
 
 In Snow, a track keeps its length in bits and a bit takes 16 or 16.5 (17 on the Plus) CPU clocks by
 zone, while the IWM writes 16-clock cells: a file named "MOOFWrite Snow" next to the program makes it
