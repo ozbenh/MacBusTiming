@@ -297,13 +297,37 @@ void outFileOnly(const char *format, ...)
 	}
 }
 
+/* "BusTiming Results N", with the first N not used yet */
+static unsigned char resultsName[64];
+
+static bool NameResults(void)
+{
+	static const char base[] = "BusTiming Results ";
+	FInfo info;
+
+	for (int n = 1; n < 1000; n++)
+	{
+		int len = sprintf((char *)resultsName + 1, "%s%d", base, n);
+		resultsName[0] = len;
+		if (GetFInfo(resultsName, 0, &info) == fnfErr)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 static void SaveResults(void)
 {
-	static const unsigned char name[] = "\pBusTiming Results";
 	short refNum;
 
-	(void)FSDelete(name, 0);
-	if (Create(name, 0, 'ttxt', 'TEXT') != noErr || FSOpen(name, 0, &refNum) != noErr)
+	if (!resultsName[0] && !NameResults())
+	{
+		printf("Could not name the results file\n");
+		return;
+	}
+	(void)FSDelete(resultsName, 0);
+	if (Create(resultsName, 0, 'ttxt', 'TEXT') != noErr || FSOpen(resultsName, 0, &refNum) != noErr)
 	{
 		printf("Could not create the results file\n");
 		return;
@@ -1746,7 +1770,7 @@ int main(void)
 		SETimingSections();
 	}
 	SaveResults();
-	printf("\nSaved to \"BusTiming Results\". Press Return to quit.\n");
+	printf("\nSaved to \"%.*s\". Press Return to quit.\n", resultsName[0], resultsName + 1);
 	getchar();
 	return 0;
 }

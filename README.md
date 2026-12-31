@@ -58,8 +58,8 @@ given model.
 
 ## What to send back
 
-- The file **"BusTiming Results"**, which the program writes next to
-  itself. It is a text file.
+- The file **"BusTiming Results N"**, which the program writes next to
+  itself: a text file, numbered from 1, a new one at each run.
 - The model of the Mac, and anything that changes its speed or its bus:
   accelerator card, cache card (IIci, IIsi, SE/30 PDS), CPU or clock
   upgrades, the amount and kind of RAM.
