@@ -33,7 +33,7 @@
 #include <Events.h>
 #include <Traps.h>
 
-#define VERSION "5"
+#define VERSION "6"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -149,6 +149,8 @@ _Static_assert(offsetof(struct restart_args, ref) == 16, "restart_args layout");
 extern void st_restart(struct restart_args *args);
 extern void st_readback(struct restart_args *args);
 extern void st_runout(struct restart_args *args);
+extern void st_sweep_pair(struct restart_args *args);
+extern void st_sweep_restart(struct restart_args *args);
 
 static volatile uint8_t *via;
 static uint8_t viaIER;
@@ -1793,6 +1795,212 @@ static void MeasureFlags(void)
 	FlagRow("T2 run out, then T2C-H written", t6, 0x00);
 }
 
+/*
+ * 9. Where in the line VIA accesses lose an E cycle. Timer 1 runs free with
+ * a period of exactly one frame, started at the start of the vertical
+ * blanking, so its count gives the VIA cycle of each read in the frame, and
+ * from that its line and CPU clock in the line (from the timer's start).
+ * Pairs: section 7's two reads of the counter low, with a pseudo-random
+ * delay between passes. Restarts: timer 2 restarted, a varied delay, read high
+ * then low, between two reads of timer 1. The raw bytes go to the file
+ * "BusTiming Sweep".
+ */
+enum { SW_PAIRS = 3000, SW_RESTARTS = 2000, SW_LATCH = 13022, SW_SPINS = 16 };
+
+/* VIA cycles since timer 1's start, from a count read, or -1 */
+static int32_t SweepCycle(uint16_t v)
+{
+	return v > SW_LATCH ? -1 : SW_LATCH - v;
+}
+
+/* 0: vertical blanking, 1: visible line, -1: next to their edges */
+static int SweepRegion(int32_t cycle)
+{
+	int32_t line = cycle * 10 / 352;
+	return line >= 1 && line <= 26 ? 0 : line >= 29 && line <= 368 ? 1 : -1;
+}
+
+/* The delays of the passes, as st_sweep_pair and st_sweep_restart make them */
+static uint16_t lfsr;
+
+static int NextSpin(void)
+{
+	lfsr = (lfsr >> 1) ^ (lfsr & 1 ? 0xB400 : 0);
+	return lfsr & (SW_SPINS - 1);
+}
+
+static void SaveSweep(const uint8_t *pairs, const uint8_t *restarts)
+{
+	static const unsigned char name[] = "\pBusTiming Sweep";
+	const long size = 64 + SW_PAIRS * 7L + SW_RESTARTS * 11L;
+	char *text = NewPtr(size);
+	short refNum;
+
+	if (!text)
+	{
+		out("No memory for the sweep file\n");
+		return;
+	}
+	long len = sprintf(text, "SWEEP latch %d pairs %d restarts %d\r", SW_LATCH, SW_PAIRS, SW_RESTARTS);
+	for (int i = 0; i < SW_PAIRS; i++)
+	{
+		const uint8_t *b = pairs + 3 * i;
+		len += sprintf(text + len, "%02X%02X%02X\r", b[0], b[1], b[2]);
+	}
+	for (int i = 0; i < SW_RESTARTS; i++)
+	{
+		const uint8_t *b = restarts + 5 * i;
+		len += sprintf(text + len, "%02X%02X%02X%02X%02X\r", b[0], b[1], b[2], b[3], b[4]);
+	}
+	(void)FSDelete(name, 0);
+	if (Create(name, 0, 'ttxt', 'TEXT') == noErr && FSOpen(name, 0, &refNum) == noErr)
+	{
+		(void)FSWrite(refNum, &len, text);
+		(void)FSClose(refNum);
+		(void)FlushVol(NULL, 0);
+	}
+	else
+	{
+		out("Could not create the sweep file\n");
+	}
+	DisposePtr(text);
+}
+
+static void SummarisePairs(const uint8_t *buf)
+{
+	static uint16_t fours[176], all[176];
+	long spacing[3] = {0}, regionFours[2] = {0}, regionAll[2] = {0};
+
+	memset(fours, 0, sizeof(fours));
+	memset(all, 0, sizeof(all));
+	for (int i = 0; i < SW_PAIRS; i++)
+	{
+		const uint8_t lo1 = buf[3 * i], lo2 = buf[3 * i + 1], hi = buf[3 * i + 2];
+		int32_t cycle = SweepCycle((uint16_t)hi << 8 | lo1);
+		if (lo1 < 16 || cycle < 0)
+		{
+			continue;
+		}
+		const uint8_t s = (uint8_t)(lo1 - lo2);
+		spacing[s == 3 ? 0 : s == 4 ? 1 : 2]++;
+		int region = SweepRegion(cycle);
+		if (region < 0)
+		{
+			continue;
+		}
+		regionAll[region]++;
+		regionFours[region] += s == 4;
+		if (region == 1)
+		{
+			int x = (int)(cycle * 10 % 352) / 2;
+			all[x]++;
+			fours[x] += s == 4;
+		}
+	}
+	out("Pairs: VIA cycles from the first read to the second: 3 x%ld, 4 x%ld, other x%ld\n", spacing[0],
+			spacing[1], spacing[2]);
+	out("4 in the vertical blanking %ld of %ld, in visible lines %ld of %ld\n", regionFours[0], regionAll[0],
+			regionFours[1], regionAll[1]);
+	int covered = 0;
+	for (int x = 0; x < 176; x++)
+	{
+		covered += all[x] != 0;
+	}
+	out("Clocks into the line (from timer 1's start) covered: %d of 176; with 4:", covered);
+	for (int x = 0; x < 176; x++)
+	{
+		if (fours[x])
+		{
+			out(" %d (%u/%u)", 2 * x, fours[x], all[x]);
+		}
+	}
+	out("\n");
+}
+
+static void SummariseRestarts(const uint8_t *buf)
+{
+	long n[2][SW_SPINS] = {{0}}, counted[2][SW_SPINS] = {{0}}, lost[2] = {0}, total[2] = {0};
+
+	lfsr = 0xACE1;
+	for (int i = 0; i < SW_RESTARTS; i++)
+	{
+		const uint8_t *b = buf + 5 * i;
+		const int spin = NextSpin();
+		int32_t cycle = SweepCycle((uint16_t)b[4] << 8 | b[3]);
+		if (b[3] < 16 || cycle < 64 || b[1] != 0xFF)
+		{
+			continue;
+		}
+		int region = SweepRegion(cycle);
+		if (region < 0)
+		{
+			continue;
+		}
+		const long timer = 0xFF - b[2];
+		const long elapsed = (uint8_t)(b[0] - b[3]);
+		n[region][spin]++;
+		counted[region][spin] += timer;
+		lost[region] += elapsed - timer;
+		total[region]++;
+	}
+	out("Restarts: VIA cycles between the two timer 1 reads less timer 2's count, mean: blanking %s, visible %s\n",
+			Fmt100s(total[0] ? lost[0] * 100 / total[0] : 0), Fmt100s(total[1] ? lost[1] * 100 / total[1] : 0));
+	for (int r = 0; r < 2; r++)
+	{
+		out("Timer 2's count by delay 0-15, %s:", r ? "visible " : "blanking");
+		for (int spin = 0; spin < SW_SPINS; spin++)
+		{
+			out(" %s", n[r][spin] ? Fmt100s(counted[r][spin] * 100 / n[r][spin]) : "-");
+		}
+		out("\n");
+	}
+}
+
+static void MeasureSweeps(void)
+{
+	out("\n9. Line sweep: VIA accesses by their place in the frame, timer 1 counting\n"
+		"frames from the start of the vertical blanking; raw data in \"BusTiming Sweep\"\n");
+	if (!Timer1Free())
+	{
+		out("Timer 1 in use: skipped\n");
+		return;
+	}
+	uint8_t *pairs = (uint8_t *)NewPtr(SW_PAIRS * 3L + SW_RESTARTS * 5L);
+	if (!pairs)
+	{
+		out("Out of memory: skipped\n");
+		return;
+	}
+	uint8_t *restarts = pairs + SW_PAIRS * 3L;
+	uint8_t acr = via[VIA_ACR], latchLo = via[VIA_T1LL], latchHi = via[VIA_T1LH];
+	struct restart_args a = {via, pairs, SW_PAIRS - 1, 0, 0, 0, 0, 0, via};
+
+	uint16_t sr = vblWindowBegin();
+	via[VIA_ACR] = (acr & ~0xE0) | 0x40;
+	st_sweep_pair(&a);
+	via[VIA_ACR] = acr;
+	RestoreIRQ(sr);
+
+	a.buf = restarts;
+	a.loops = SW_RESTARTS - 1;
+	sr = vblWindowBegin();
+	BorrowTimer();
+	via[VIA_ACR] = (acr & ~0xE0) | 0x40;
+	st_sweep_restart(&a);
+	via[VIA_ACR] = acr;
+	windowUsed = 65000;
+	ReturnTimer();
+	RestoreIRQ(sr);
+
+	via[VIA_T1LL] = latchLo;
+	via[VIA_T1LH] = latchHi;
+
+	SummarisePairs(pairs);
+	SummariseRestarts(restarts);
+	SaveSweep(pairs, restarts);
+	DisposePtr((Ptr)pairs);
+}
+
 void SETimingSections(void)
 {
 	printf("\nSETiming v%s sections, about a minute more.\n\n", VERSION);
@@ -1887,6 +2095,7 @@ void SETimingSections(void)
 	MeasureTimerRestarts();
 	MeasureRunOuts();
 	MeasureFlags();
+	MeasureSweeps();
 
 	out("\nTimer overhead %u, stamp %lu ticks, missed VBLs %lu, bus errors %lu, disturbed %lu, %lu s\n", t0,
 			(unsigned long)stampCost, (unsigned long)vblMisses, (unsigned long)faults,

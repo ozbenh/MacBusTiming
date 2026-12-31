@@ -211,3 +211,74 @@ st_runout:
 	dbf	%d4,2b
 3:	movem.l	(%sp)+,%d4-%d5/%a2-%a3
 	rts
+
+| void st_sweep_pair(struct restart_args *args)
+|
+| Starts timer 1 with the latch at $32DE: run free (ACR set by the caller),
+| it counts one frame, 13024 VIA cycles, per period. Then n x (its counter
+| low twice and its counter high, into the buffer; a delay of 0 to 15 dbf
+| turns of 10 clocks and 0 to 3 nop and dbf turns of 14 clocks, from a
+| 16-bit LFSR, $B400, seeded $ACE1). a1 = the VIA.
+
+	.globl	st_sweep_pair
+st_sweep_pair:
+	move.l	4(%sp),%a0
+	movem.l	%d4-%d5/%a3,-(%sp)
+	move.l	(%a0),%a1
+	move.l	4(%a0),%a3
+	move.w	8(%a0),%d4
+	move.w	#0xACE1,%d5
+	move.b	#0xDE,0x0800(%a1)
+	move.b	#0x32,0x0A00(%a1)
+1:	move.b	0x0800(%a1),(%a3)+
+	move.b	0x0800(%a1),(%a3)+
+	move.b	0x0A00(%a1),(%a3)+
+	lsr.w	#1,%d5
+	bcc.s	3f
+	eor.w	#0xB400,%d5
+3:	move.w	%d5,%d0
+	and.w	#15,%d0
+2:	dbf	%d0,2b
+	move.w	%d5,%d0
+	lsr.w	#4,%d0
+	and.w	#3,%d0
+	bra.s	5f
+4:	nop
+5:	dbf	%d0,4b
+	dbf	%d4,1b
+	movem.l	(%sp)+,%d4-%d5/%a3
+	rts
+
+| void st_sweep_restart(struct restart_args *args)
+|
+| Timer 1 as in st_sweep_pair. n x (timer 1 low; restart timer 2 by writing
+| $FF to its counter high, its latch low at $FF; a delay of 0 to 15 dbf
+| turns, as in st_sweep_pair; timer 2 high, then low, as The Surgeon reads them; timer 1 low,
+| then high), the five bytes into the buffer. a1 = the VIA.
+
+	.globl	st_sweep_restart
+st_sweep_restart:
+	move.l	4(%sp),%a0
+	movem.l	%d4-%d5/%a3,-(%sp)
+	move.l	(%a0),%a1
+	move.l	4(%a0),%a3
+	move.w	8(%a0),%d4
+	move.w	#0xACE1,%d5
+	move.b	#-1,0x1000(%a1)
+	move.b	#0xDE,0x0800(%a1)
+	move.b	#0x32,0x0A00(%a1)
+1:	move.b	0x0800(%a1),(%a3)+
+	move.b	#-1,0x1200(%a1)
+	lsr.w	#1,%d5
+	bcc.s	3f
+	eor.w	#0xB400,%d5
+3:	move.w	%d5,%d0
+	and.w	#15,%d0
+2:	dbf	%d0,2b
+	move.b	0x1200(%a1),(%a3)+
+	move.b	0x1000(%a1),(%a3)+
+	move.b	0x0800(%a1),(%a3)+
+	move.b	0x0A00(%a1),(%a3)+
+	dbf	%d4,1b
+	movem.l	(%sp)+,%d4-%d5/%a3
+	rts
