@@ -18,8 +18,8 @@ The last sections check the VIA timers: the time lost when a timer is
 restarted as the copy protection of The Surgeon does it, how a timer runs
 out cycle by cycle, and the rules of their interrupt flags. A line sweep
 then finds where in a screen line two VIA accesses lose a VIA cycle,
-with timer 1 counting frames as a reference, and writes its raw data to
-the file "BusTiming Sweep" next to the results.
+with timer 1 counting frames as a reference, and adds its raw data at
+the end of the results file.
 `se_compare.py` puts these sections of two results files side by side.
 
 The results help the [Snow](https://github.com/twvd/snow) emulator get the

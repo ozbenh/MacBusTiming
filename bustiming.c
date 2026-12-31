@@ -28,7 +28,7 @@
 void out(const char *format, ...);
 void SETimingSections(void);
 
-#define VERSION "7.5"
+#define VERSION "7.6"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -275,6 +275,22 @@ void out(const char *format, ...)
 	va_end(args);
 
 	fputs(line, stdout);
+	for (const char *c = line; *c && outLength < sizeof(outText); c++)
+	{
+		outText[outLength++] = (*c == '\n') ? '\r' : *c;
+	}
+}
+
+/* Into the results file only, not on the screen: for raw data */
+void outFileOnly(const char *format, ...)
+{
+	char line[256];
+	va_list args;
+
+	va_start(args, format);
+	vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+
 	for (const char *c = line; *c && outLength < sizeof(outText); c++)
 	{
 		outText[outLength++] = (*c == '\n') ? '\r' : *c;

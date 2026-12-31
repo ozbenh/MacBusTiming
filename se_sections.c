@@ -165,6 +165,7 @@ static uint8_t *ioBuf;
 
 /* BusTiming's output, saved with its results */
 void out(const char *format, ...);
+void outFileOnly(const char *format, ...);
 
 /* VIA ticks to tenths of microseconds */
 static uint32_t Us10(uint32_t t)
@@ -1802,8 +1803,8 @@ static void MeasureFlags(void)
  * from that its line and CPU clock in the line (from the timer's start).
  * Pairs: section 7's two reads of the counter low, with a pseudo-random
  * delay between passes. Restarts: timer 2 restarted, a varied delay, read high
- * then low, between two reads of timer 1. The raw bytes go to the file
- * "BusTiming Sweep".
+ * then low, between two reads of timer 1. The raw bytes go to the end of
+ * the results file.
  */
 enum { SW_PAIRS = 3000, SW_RESTARTS = 2000, SW_LATCH = 13022, SW_SPINS = 16 };
 
@@ -1829,41 +1830,31 @@ static int NextSpin(void)
 	return lfsr & (SW_SPINS - 1);
 }
 
-static void SaveSweep(const uint8_t *pairs, const uint8_t *restarts)
-{
-	static const unsigned char name[] = "\pBusTiming Sweep";
-	const long size = 64 + SW_PAIRS * 7L + SW_RESTARTS * 11L;
-	char *text = NewPtr(size);
-	short refNum;
+static uint8_t *sweepData;
 
-	if (!text)
+/* The raw bytes of the sweeps, at the end of the results file only */
+static void AppendSweep(void)
+{
+	if (!sweepData)
 	{
-		out("No memory for the sweep file\n");
 		return;
 	}
-	long len = sprintf(text, "SWEEP latch %d pairs %d restarts %d\r", SW_LATCH, SW_PAIRS, SW_RESTARTS);
+	const uint8_t *pairs = sweepData, *restarts = sweepData + SW_PAIRS * 3L;
+	outFileOnly("\nRaw data of section 9, latch %d: %d pairs (low, low, high of timer 1), then\n"
+			"%d restarts (timer 1 low, timer 2 high, timer 2 low, timer 1 low, timer 1 high)\n",
+			SW_LATCH, SW_PAIRS, SW_RESTARTS);
 	for (int i = 0; i < SW_PAIRS; i++)
 	{
 		const uint8_t *b = pairs + 3 * i;
-		len += sprintf(text + len, "%02X%02X%02X\r", b[0], b[1], b[2]);
+		outFileOnly("%02X%02X%02X\n", b[0], b[1], b[2]);
 	}
 	for (int i = 0; i < SW_RESTARTS; i++)
 	{
 		const uint8_t *b = restarts + 5 * i;
-		len += sprintf(text + len, "%02X%02X%02X%02X%02X\r", b[0], b[1], b[2], b[3], b[4]);
+		outFileOnly("%02X%02X%02X%02X%02X\n", b[0], b[1], b[2], b[3], b[4]);
 	}
-	(void)FSDelete(name, 0);
-	if (Create(name, 0, 'ttxt', 'TEXT') == noErr && FSOpen(name, 0, &refNum) == noErr)
-	{
-		(void)FSWrite(refNum, &len, text);
-		(void)FSClose(refNum);
-		(void)FlushVol(NULL, 0);
-	}
-	else
-	{
-		out("Could not create the sweep file\n");
-	}
-	DisposePtr(text);
+	DisposePtr((Ptr)sweepData);
+	sweepData = NULL;
 }
 
 static void SummarisePairs(const uint8_t *buf)
@@ -1959,7 +1950,7 @@ static void SummariseRestarts(const uint8_t *buf)
 static void MeasureSweeps(void)
 {
 	out("\n9. Line sweep: VIA accesses by their place in the frame, timer 1 counting\n"
-		"frames from the start of the vertical blanking; raw data in \"BusTiming Sweep\"\n");
+		"frames from the start of the vertical blanking; raw data at the end of this file\n");
 	if (!Timer1Free())
 	{
 		out("Timer 1 in use: skipped\n");
@@ -1997,8 +1988,7 @@ static void MeasureSweeps(void)
 
 	SummarisePairs(pairs);
 	SummariseRestarts(restarts);
-	SaveSweep(pairs, restarts);
-	DisposePtr((Ptr)pairs);
+	sweepData = pairs;
 }
 
 void SETimingSections(void)
@@ -2100,6 +2090,7 @@ void SETimingSections(void)
 	out("\nTimer overhead %u, stamp %lu ticks, missed VBLs %lu, bus errors %lu, disturbed %lu, %lu s\n", t0,
 			(unsigned long)stampCost, (unsigned long)vblMisses, (unsigned long)faults,
 			(unsigned long)disturbed, (unsigned long)((ticks() - start) / 60));
+	AppendSweep();
 	if (timer1Started)
 	{
 		Timer1Stop();
