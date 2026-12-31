@@ -33,7 +33,7 @@
 #include <Events.h>
 #include <Traps.h>
 
-#define VERSION "6"
+#define VERSION "7"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -1991,6 +1991,104 @@ static void MeasureSweeps(void)
 	sweepData = pairs;
 }
 
+/*
+ * Section 6's loop over a frame or more, from the start of the vertical
+ * blanking: each loop's own timer 1 reading, to find where in the frame a
+ * difference in the loop time comes from.
+ */
+enum { TR_RUNS = 3, TR_MAX_LOOPS = 340, TR_PER_LINE = 16 };
+static const uint16_t traceSpins[TR_RUNS] = {20, 80, 200};
+static const uint16_t traceLoops[TR_RUNS] = {TR_MAX_LOOPS, 300, 120};
+static uint8_t *traceData;
+
+/* A loop's reading, in ticks from the restart */
+static uint16_t TraceReading(const uint8_t *b)
+{
+	return 0xFFFF - (((uint16_t)b[0] << 8) | b[1]);
+}
+
+static void MeasureRestartTrace(void)
+{
+	out("\n10. Section 6's loop traced, timer 1 restarted, timer 2 the reference: run time,\n"
+		"and timer 1's mean reading by eighth of the run; raw data at the end of this file\n");
+	if (!Timer1Free())
+	{
+		out("Timer 1 in use: skipped\n");
+		return;
+	}
+	long bytes = 0;
+	for (int i = 0; i < TR_RUNS; i++)
+	{
+		bytes += traceLoops[i] * 2L;
+	}
+	traceData = (uint8_t *)NewPtr(bytes);
+	if (!traceData)
+	{
+		out("Out of memory: skipped\n");
+		return;
+	}
+	uint8_t latchLo = via[VIA_T1LL], latchHi = via[VIA_T1LH];
+	uint8_t *p = traceData;
+	for (int i = 0; i < TR_RUNS; i++)
+	{
+		uint16_t loops = traceLoops[i];
+		struct restart_args a = {TimerBase(1), p, loops - 1, traceSpins[i], 0, 0, 0, 0, TimerBase(2)};
+		WindowBegin();
+		st_restart(&a);
+		uint16_t ref = 0xFFFF - Count(a.hi1, a.lo, a.hi2);
+		windowUsed += ref;
+		WindowEnd();
+
+		/* Readings off by 256 when the low byte wrapped between the two reads, as in section 6 */
+		static uint32_t sorted[TR_MAX_LOOPS];
+		for (int l = 0; l < loops; l++)
+		{
+			sorted[l] = TraceReading(p + 2 * l);
+		}
+		Sort32(sorted, loops);
+		uint32_t median = sorted[loops / 2];
+		char eighths[8][12];
+		for (int e = 0; e < 8; e++)
+		{
+			uint32_t sum = 0;
+			int n = 0;
+			for (int l = e * loops / 8; l < (e + 1) * loops / 8; l++, n++)
+			{
+				uint32_t x = TraceReading(p + 2 * l);
+				sum += x + 128 < median ? x + 256 : x > median + 128 ? x - 256 : x;
+			}
+			strcpy(eighths[e], Fmt100s(n ? (int32_t)(sum * 100 / n) : 0));
+		}
+		out("spin %3u x%3u: %5u ticks, %s per loop; %s %s %s %s %s %s %s %s\n", traceSpins[i], loops, ref,
+				Fmt100s((int32_t)((uint32_t)ref * 100 / loops)), eighths[0], eighths[1], eighths[2], eighths[3],
+				eighths[4], eighths[5], eighths[6], eighths[7]);
+		p += loops * 2L;
+	}
+	via[VIA_T1LL] = latchLo;
+	via[VIA_T1LH] = latchHi;
+}
+
+/* The raw readings of section 10, at the end of the results file only */
+static void AppendTrace(void)
+{
+	if (!traceData)
+	{
+		return;
+	}
+	outFileOnly("\nRaw data of section 10: timer 1 high and low read in each loop, %d loops a line\n", TR_PER_LINE);
+	const uint8_t *p = traceData;
+	for (int i = 0; i < TR_RUNS; i++)
+	{
+		outFileOnly("spin %u x%u\n", traceSpins[i], traceLoops[i]);
+		for (int l = 0; l < traceLoops[i]; l++, p += 2)
+		{
+			outFileOnly("%02X%02X%s", p[0], p[1], (l + 1) % TR_PER_LINE == 0 || l + 1 == traceLoops[i] ? "\n" : " ");
+		}
+	}
+	DisposePtr((Ptr)traceData);
+	traceData = NULL;
+}
+
 void SETimingSections(void)
 {
 	printf("\nSETiming v%s sections, about a minute more.\n\n", VERSION);
@@ -2086,11 +2184,13 @@ void SETimingSections(void)
 	MeasureRunOuts();
 	MeasureFlags();
 	MeasureSweeps();
+	MeasureRestartTrace();
 
 	out("\nTimer overhead %u, stamp %lu ticks, missed VBLs %lu, bus errors %lu, disturbed %lu, %lu s\n", t0,
 			(unsigned long)stampCost, (unsigned long)vblMisses, (unsigned long)faults,
 			(unsigned long)disturbed, (unsigned long)((ticks() - start) / 60));
 	AppendSweep();
+	AppendTrace();
 	if (timer1Started)
 	{
 		Timer1Stop();
