@@ -36,3 +36,41 @@ bt_call:
 	move.b	%d4,21(%a1)
 	movem.l	(%sp)+,%d2-%d7/%a2-%a4
 	rts
+
+| int bt_guard(void (*fn)(void *), void *arg, volatile uint32_t *vector)
+|
+| Calls fn(arg) with the bus error vector taken over, and returns 1 if a bus
+| error ended it, else 0. Supervisor mode, interrupts masked. The nop waits
+| for the last writes of the 68020 and up, so that their bus errors come
+| while the vector is ours.
+
+	.globl	bt_guard
+bt_guard:
+	move.l	12(%sp),%a0
+	movem.l	%d2-%d7/%a2-%a6,-(%sp)
+	move.l	%a0,-(%sp)
+	move.l	(%a0),-(%sp)
+	lea	guard_sp(%pc),%a1
+	move.l	%sp,(%a1)
+	lea	guard_fault(%pc),%a1
+	move.l	%a1,(%a0)
+	move.l	60(%sp),-(%sp)
+	move.l	60(%sp),%a0
+	jsr	(%a0)
+	addq.l	#4,%sp
+	nop
+	moveq	#0,%d0
+	bra.s	guard_end
+guard_fault:
+	move.l	guard_sp(%pc),%sp
+	moveq	#1,%d0
+guard_end:
+	move.l	(%sp)+,%d1
+	move.l	(%sp)+,%a0
+	move.l	%d1,(%a0)
+	movem.l	(%sp)+,%d2-%d7/%a2-%a6
+	rts
+
+	.align	2
+guard_sp:
+	.long	0

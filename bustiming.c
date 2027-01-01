@@ -28,7 +28,7 @@
 void out(const char *format, ...);
 void SETimingSections(void);
 
-#define VERSION "7.7"
+#define VERSION "7.8"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -67,6 +67,7 @@ void SETimingSections(void);
 #define OP_WRITE_L	0x2081	/* move.l d1,(a0) */
 #define OP_READ_DL	0x2028	/* move.l d16(a0),d0 */
 #define OP_LEA_A0	0x41E8	/* lea d16(a0),a0 */
+#define OP_MOVE16	0xF610	/* move16 (a0),xxx.l */
 #define OP_REG		0x1001	/* move.b d1,d0 */
 #define OP_FILL		0x2A01	/* move.l d1,d5 */
 #define OP_DBRA_D6	0x51CE	/* dbra d6,<disp> */
@@ -172,6 +173,13 @@ static void cacrSet(uint32_t v)
 	__asm__ volatile("move.l %0,%%d0\n\t.short 0x4e7b,0x0002" : : "d"(v) : "d0", "memory");
 }
 
+static uint32_t vbrGet(void)
+{
+	uint32_t v;
+	__asm__ volatile(".short 0x4e7a,0x0801\n\tmove.l %%d0,%0" : "=d"(v) : : "d0");
+	return v;
+}
+
 /* cpusha dc: pushes the dirty lines of the 68040 data cache and invalidates it */
 static void cpushaDC(void)
 {
@@ -212,6 +220,12 @@ _Static_assert(offsetof(struct bt_args, target2) == 28, "bt_args layout");
 
 extern void bt_call(struct bt_args *args);
 
+/*
+ * Calls fn(arg) with the bus error vector taken over, and returns whether a
+ * bus error ended it. Interrupts must be masked.
+ */
+extern int bt_guard(void (*fn)(void *), void *arg, volatile uint32_t *vector);
+
 /* Machine */
 static long machType, cpuType, sysVersion, clockHz, tmgrVersion;
 static const char *machName = "unknown";
@@ -235,8 +249,11 @@ static bool scsiIsEsp;
 static uint8_t ascVersion;
 static bool ascWritable;
 static const char *iwmMode = "absent";
-static uint8_t iwmProbe[4];
+static uint8_t iwmProbe[6];
 static uint8_t viaIER;
+static volatile uint32_t *busErrorVector;
+static bool addr32;			/* 32-bit addressing */
+static bool screenIsRam;	/* The address of the screen leads to the RAM */
 
 /* Measurement settings */
 static bool vblSync;
@@ -527,9 +544,9 @@ static void FlushCode(void)
  * Generates: start the timer; loop: n x (op, k x filler); dbra; read the
  * timer. With a step (MODE_DCACHE), op is move.l d16(a0),d0 with d16 = i x
  * step, and lea n x step(a0),a0 comes before the dbra. With pair, every
- * other op reads (a1) instead of (a0).
+ * other op reads (a1) instead of (a0). move16 (a0),xxx.l writes to dest.
  */
-static void Generate(uint16_t op, int16_t step, int n, int k, bool pair)
+static void Generate(uint16_t op, int16_t step, int n, int k, bool pair, volatile uint8_t *dest)
 {
 	uint16_t *p = codeBuf;
 
@@ -542,6 +559,11 @@ static void Generate(uint16_t op, int16_t step, int n, int k, bool pair)
 		if (op == OP_READ_DL)
 		{
 			*p++ = (uint16_t)(i * step);
+		}
+		else if (op == OP_MOVE16)
+		{
+			*p++ = (uint32_t)dest >> 16;
+			*p++ = (uint16_t)(uint32_t)dest;
 		}
 		for (int j = 0; j < k; j++)
 		{
@@ -573,8 +595,10 @@ enum { PRE_NONE, PRE_IWM, PRE_WSRC };
  * MODE_DCACHE: the data cache is on and empty at the start of the run; the
  * accesses are long reads at a0 + i x step in the block, and a0 moves on by
  * n x step after each block.
+ * MODE_LINE_WRITE: move16 from a0, whose line is in the data cache, so that
+ * only its write goes to the bus (MC68040UM 4.3).
  */
-enum { MODE_PLAIN, MODE_ICACHE_OFF, MODE_DCACHE };
+enum { MODE_PLAIN, MODE_ICACHE_OFF, MODE_DCACHE, MODE_LINE_WRITE };
 
 #define MAX_TARGETS		40
 #define MAX_K			40
@@ -605,6 +629,8 @@ struct target
 	uint8_t mode;
 	int16_t step;				/* MODE_DCACHE */
 	volatile uint8_t *addr2;	/* Pair: read in turn with addr */
+	volatile uint8_t *dest;		/* MODE_LINE_WRITE: line written */
+	bool faulted;				/* A bus error ended a run: no longer measured */
 	struct result r[MAX_K];
 };
 
@@ -627,13 +653,20 @@ static struct target *AddTarget(const char *name, volatile uint8_t *addr, uint8_
 	t->mode = MODE_PLAIN;
 	t->step = 0;
 	t->addr2 = NULL;
+	t->dest = NULL;
+	t->faulted = false;
 	return t;
 }
 
 /* Bytes of the access instruction */
 static int OpBytes(const struct target *t)
 {
-	return t->mode == MODE_DCACHE ? 4 : 2;
+	switch (t->mode)
+	{
+	case MODE_DCACHE: return 4;
+	case MODE_LINE_WRITE: return 6;
+	default: return 2;
+	}
 }
 
 /* Accesses per block for k fillers, so the code stays in the I-cache */
@@ -679,6 +712,10 @@ static uint16_t OpFor(const struct target *t)
 	{
 		return OP_READ_DL;
 	}
+	if (t->mode == MODE_LINE_WRITE)
+	{
+		return OP_MOVE16;
+	}
 	switch (t->kind)
 	{
 	case KIND_READ: return t->size == 4 ? OP_READ_L : OP_READ;
@@ -706,6 +743,11 @@ static void DcacheInvalidate(void)
 	}
 }
 
+static bool UsesDcache(const struct target *t)
+{
+	return t->mode == MODE_DCACHE || t->mode == MODE_LINE_WRITE;
+}
+
 /* Sets up the caches for the target's mode, after WindowBegin */
 static void CacheModeBegin(const struct target *t)
 {
@@ -713,7 +755,7 @@ static void CacheModeBegin(const struct target *t)
 	{
 		cacrSet(cacrGet() & ~IcacheBit());
 	}
-	else if (t->mode == MODE_DCACHE)
+	else if (UsesDcache(t))
 	{
 		cacrSet(cacrGet() | (cpuType == 4 ? 0x0100UL : 0x80000000UL));
 	}
@@ -726,7 +768,7 @@ static void CacheModeEnd(const struct target *t)
 	{
 		cacrSet(cacrGet() | (cacrSaved & IcacheBit()));
 	}
-	else if (t->mode == MODE_DCACHE)
+	else if (UsesDcache(t))
 	{
 		DcacheInvalidate();
 		cacrSet(cacrGet() & ~(cpuType == 4 ? 0x0100UL : 0x80000000UL));
@@ -735,28 +777,64 @@ static void CacheModeEnd(const struct target *t)
 
 static uint16_t RunTarget(const struct target *t, struct bt_args *a)
 {
-	if (t->mode == MODE_DCACHE)
+	if (UsesDcache(t))
 	{
 		DcacheInvalidate();
+	}
+	if (t->mode == MODE_LINE_WRITE)
+	{
+		/*
+		 * The write leaves no table search for the move16, which could corrupt
+		 * the line it writes (MC68040UM 3.2.1). The read caches the source.
+		 */
+		*(volatile uint32_t *)t->dest = 0;
+		(void)*(volatile uint32_t *)t->addr;
 	}
 	return Run(a);
 }
 
-/* One window: optional warm-up run, then the timed run */
-static uint16_t TimedWindow(struct target *t, struct bt_args *a)
+/* What a window runs, under bt_guard() */
+struct window_runs
 {
-	WindowBegin();
-	TargetPre(t, a);
-	CacheModeBegin(t);
+	struct target *t;
+	struct bt_args *a;
+	uint16_t ticks;
+};
+
+static void WindowRuns(void *arg)
+{
+	struct window_runs *w = arg;
+
+	TargetPre(w->t, w->a);
+	CacheModeBegin(w->t);
 	if (cpuType != 1)
 	{
-		(void)RunTarget(t, a);
+		(void)RunTarget(w->t, w->a);
 	}
-	uint16_t ticks = RunTarget(t, a);
-	CacheModeEnd(t);
-	TargetPost(t);
+	w->ticks = RunTarget(w->t, w->a);
+	CacheModeEnd(w->t);
+	TargetPost(w->t);
+}
+
+/*
+ * One window: optional warm-up run, then the timed run. After a bus error,
+ * marks the target as faulted and returns 0.
+ */
+static uint16_t TimedWindow(struct target *t, struct bt_args *a)
+{
+	struct window_runs w = {t, a, 0};
+
+	WindowBegin();
+	if (bt_guard(WindowRuns, &w, busErrorVector))
+	{
+		t->faulted = true;
+		w.ticks = 0;
+		CacheModeEnd(t);
+		/* How long the run took isn't known: the Time Manager gets its interrupt now */
+		borrowedPending = true;
+	}
 	WindowEnd();
-	return ticks;
+	return w.ticks;
 }
 
 static void SortU16(uint16_t *v, int n)
@@ -787,11 +865,11 @@ static void Measure(struct target *t, int ki)
 	struct bt_args a = {0};
 
 	r->ok = false;
-	if (n < 1)
+	if (n < 1 || t->faulted)
 	{
 		return;
 	}
-	Generate(OpFor(t), t->step, n, k, t->addr2 != NULL);
+	Generate(OpFor(t), t->step, n, k, t->addr2 != NULL, t->dest);
 	a.code = codeBuf;
 	a.target = t->addr;
 	a.target2 = t->addr2;
@@ -802,6 +880,10 @@ static void Measure(struct target *t, int ki)
 	/* Trial with one loop to choose the loop count */
 	a.loops = 0;
 	int32_t one = (int32_t)TimedWindow(t, &a) - t0;
+	if (t->faulted)
+	{
+		return;
+	}
 	if (one < 1)
 	{
 		one = 1;
@@ -826,6 +908,10 @@ static void Measure(struct target *t, int ki)
 	for (int i = 0; i < repeats; i++)
 	{
 		v[i] = TimedWindow(t, &a);
+		if (t->faulted)
+		{
+			return;
+		}
 	}
 	SortU16(v, repeats);
 	r->n = n;
@@ -842,7 +928,7 @@ static void MeasureT0(void)
 	struct bt_args a = {0};
 	uint16_t v[16];
 
-	Generate(OP_REG, 0, 0, 0, false);
+	Generate(OP_REG, 0, 0, 0, false, NULL);
 	a.code = codeBuf;
 	a.target = ramBuf;
 	a.t2l = &via[VIA_T2CL];
@@ -883,7 +969,7 @@ static int nScans;
 
 static void AddScan(struct target *t)
 {
-	if (t)
+	if (t && !t->faulted)
 	{
 		scans[nScans++].t = t;
 	}
@@ -900,7 +986,7 @@ static void MeasureScan(struct scan *sc, int k)
 	struct bt_args a = {0};
 	uint16_t v[SCAN_REPEATS];
 
-	Generate(OpFor(t), 0, 1, k, false);
+	Generate(OpFor(t), 0, 1, k, false, NULL);
 	a.code = codeBuf;
 	a.target = t->addr;
 	a.t2l = &via[VIA_T2CL];
@@ -963,6 +1049,8 @@ static void DetectMachine(void)
 			}
 		}
 	}
+	busErrorVector = (volatile uint32_t *)((cpuType >= 2 ? vbrGet() : 0) + 8);
+	addr32 = GestaltOr('addr', 0) & 1;
 	compact68k = cpuType == 1 && (machType == MACH_512KE || machType == MACH_PLUS ||
 			machType == MACH_SE || machType == MACH_CLASSIC);
 	/* Not set by the ROMs of the compacts and of the Mac II, which leave $FFFFFFFF */
@@ -973,6 +1061,35 @@ static void DetectMachine(void)
 	via = (volatile uint8_t *)lm32(LM_VIA);
 	viaIER = via[VIA_IER];
 	screen = (volatile uint8_t *)lm32(LM_SCRNBASE);
+	/*
+	 * 24-bit addressing ignores the high byte, and the RAM is below $800000:
+	 * the $F9001000 of a Quadra 700 is its RAM at $1000
+	 */
+	screenIsRam = cpuType >= 3 && !addr32 && ((uint32_t)screen & 0x00FFFFFFUL) < 0x00800000UL;
+}
+
+/* A byte read under bt_guard() */
+struct guarded_read
+{
+	volatile uint8_t *addr;
+	uint8_t value;
+};
+
+static void GuardedReadBody(void *arg)
+{
+	struct guarded_read *r = arg;
+	r->value = *r->addr;
+}
+
+/* Reads a byte into value. False after a bus error. */
+static bool GuardedRead(volatile uint8_t *addr, uint8_t *value)
+{
+	struct guarded_read r = {addr, 0};
+	uint16_t sr = DisableIRQ();
+	bool fault = bt_guard(GuardedReadBody, &r, busErrorVector);
+	RestoreIRQ(sr);
+	*value = r.value;
+	return !fault;
 }
 
 /* The IIfx and the Quadra 900/950: SCC and SWIM behind IOPs, SCSI not tried for now */
@@ -990,31 +1107,46 @@ static bool IsDuo(void)
 /*
  * IWM or SWIM: the accesses below are harmless in both modes. In IWM mode
  * every access sets or clears a state line: $1C00 is Q7L, $1A00 Q6H and
- * $1800 Q6L, so this reads the status register twice and leaves Q6 and Q7
- * low. In ISM mode they read the mode, setup, mode and phases registers.
+ * $1800 Q6L, so this reads the status register four times and leaves Q6 and
+ * Q7 low. In ISM mode they read the mode, setup, mode and phases registers.
  * The ISM mode register has bit 6 set, the IWM status register has it clear.
+ * The read that sets Q6 doesn't give the status yet on real machines, and the
+ * one after it only once: the last two reads of the status are compared.
  */
-static bool ProbeIwm(bool *busy)
+static void IwmProbeReads(void *arg)
 {
-	uint16_t sr = DisableIRQ();
+	(void)arg;
 	iwmProbe[0] = iwm[0x1C00];
 	iwmProbe[1] = iwm[0x1A00];
 	iwmProbe[2] = iwm[0x1C00];
-	iwmProbe[3] = iwm[0x1800];
-	RestoreIRQ(sr);
+	iwmProbe[3] = iwm[0x1C00];
+	iwmProbe[4] = iwm[0x1C00];
+	iwmProbe[5] = iwm[0x1800];
+}
 
-	if ((iwmProbe[2] & 0x40) && iwmProbe[0] == iwmProbe[2])
+static bool ProbeIwm(bool *busy)
+{
+	uint16_t sr = DisableIRQ();
+	bool fault = bt_guard(IwmProbeReads, NULL, busErrorVector);
+	RestoreIRQ(sr);
+	if (fault)
+	{
+		iwmMode = "bus error";
+		return false;
+	}
+
+	if ((iwmProbe[4] & 0x40) && iwmProbe[0] == iwmProbe[4] && iwmProbe[2] == iwmProbe[4])
 	{
 		iwmMode = "ISM";
 		/* Motor on, action or write */
-		*busy = iwmProbe[2] & 0x98;
+		*busy = iwmProbe[4] & 0x98;
 		return true;
 	}
-	if ((iwmProbe[1] & 0x7F) == (iwmProbe[2] & 0x7F))
+	if (!(iwmProbe[4] & 0x40) && (iwmProbe[3] & 0x7F) == (iwmProbe[4] & 0x7F))
 	{
 		iwmMode = "IWM";
 		/* Drive enabled */
-		*busy = iwmProbe[2] & 0x20;
+		*busy = iwmProbe[4] & 0x20;
 		return true;
 	}
 	iwmMode = "unknown";
@@ -1109,9 +1241,12 @@ static void DetectDevices(void)
 		asc = IoPointer(LM_ASCBASE);
 		hasAsc = asc != NULL;
 	}
+	if (hasAsc && !GuardedRead(asc + 0x800, &ascVersion))
+	{
+		hasAsc = false;
+	}
 	if (hasAsc)
 	{
-		ascVersion = asc[0x800];
 		/* Only the original ASC: $806 (volume) reads back what was written */
 		ascWritable = ascVersion == 0x00;
 	}
@@ -1148,7 +1283,7 @@ static void DetectDevices(void)
 			{
 			}
 		}
-		if (busy && strcmp(iwmMode, "unknown"))
+		if (busy && strcmp(iwmMode, "unknown") && strcmp(iwmMode, "bus error"))
 		{
 			iwmMode = "busy";
 		}
@@ -1218,7 +1353,7 @@ static uint32_t RamTop(void)
 	{
 		top24 = 0x800000;
 	}
-	if (!(GestaltOr('addr', 0) & 1) && top > top24)
+	if (!addr32 && top > top24)
 	{
 		top = top24;
 	}
@@ -1260,7 +1395,7 @@ static void BuildTargets(void)
 	}
 	romTarget = AddTarget("ROM read", romAddr + 0x100, KIND_READ, PRE_NONE, NULL, 0);
 	AddTarget("ROM read.l", romAddr + 0x100, KIND_READ, PRE_NONE, NULL, 0)->size = 4;
-	if (screen)
+	if (screen && !screenIsRam)
 	{
 		/* First bytes of the screen, written back with the value read */
 		screenTarget = AddTarget("Screen read", screen, KIND_READ, PRE_NONE, NULL, 0);
@@ -1290,6 +1425,13 @@ static void BuildTargets(void)
 		t->size = 4;
 		t->mode = MODE_DCACHE;
 		t->step = 16;
+	}
+	if (cpuType == 5 && dcBuf)
+	{
+		struct target *t = AddTarget("Line write", dcBuf, KIND_WRITE, PRE_NONE, NULL, 0);
+		t->size = 16;
+		t->mode = MODE_LINE_WRITE;
+		t->dest = dcBuf + 256;
 	}
 	AddTarget("VIA1 DDRB read", via + VIA_DDRB, KIND_READ, PRE_NONE, NULL, 0);
 	AddTarget("VIA1 IER read", via + VIA_IER, KIND_READ, PRE_NONE, NULL, 0);
@@ -1504,6 +1646,10 @@ static void PrintHeader(void)
 	{
 		out("VIA clock: not measured (no Microseconds or no RTC seconds), nominal %ld\n", (long)VIA_HZ);
 	}
+	if (cpuType >= 3)
+	{
+		out("Addressing: %s\n", addr32 ? "32-bit" : "24-bit");
+	}
 	out("Screen $%08lX, RAM buffer $%08lX, RAM top $%08lX\n", (unsigned long)screen,
 			(unsigned long)ramBuf, (unsigned long)RamTop());
 	if (ScreenBytes())
@@ -1512,11 +1658,15 @@ static void PrintHeader(void)
 		out("Screen %d bits per pixel, row $%X bytes, $%lX bytes\n", (**pm).pixelSize,
 				(**pm).rowBytes & 0x3FFF, (unsigned long)ScreenBytes());
 	}
+	if (screenIsRam)
+	{
+		out("Screen rows skipped: with 24-bit addressing, the screen's address is in the RAM\n");
+	}
 	out("VIA1 $%08lX IER $%02X\n", (unsigned long)via, viaIER);
 	out("VIA2 %s $%08lX\n", hasVia2 ? "yes" : "no", (unsigned long)via2);
 	out("SCC %s rd $%08lX wr $%08lX\n", hasScc ? "yes" : "no", (unsigned long)sccRd, (unsigned long)sccWr);
-	out("IWM/SWIM $%08lX %s (probe %02X %02X %02X %02X)\n", (unsigned long)iwm, iwmMode,
-			iwmProbe[0], iwmProbe[1], iwmProbe[2], iwmProbe[3]);
+	out("IWM/SWIM $%08lX %s (probe %02X %02X %02X %02X %02X %02X)\n", (unsigned long)iwm, iwmMode,
+			iwmProbe[0], iwmProbe[1], iwmProbe[2], iwmProbe[3], iwmProbe[4], iwmProbe[5]);
 	out("SCSI %s $%08lX (%s%s), SCSIBase $%08lX\n", hasScsi ? "yes" : "no", (unsigned long)scsi,
 			scsiIsEsp ? "53C96 assumed" : "5380 assumed", scsiNote, (unsigned long)lmScsiBase);
 	out("ASC %s $%08lX version $%02X\n", hasAsc ? "yes" : "no", (unsigned long)asc, ascVersion);
@@ -1526,6 +1676,14 @@ static void PrintHeader(void)
 	}
 	out("VBL sync %s (misses %lu), repeats %d, run budget %lu ticks, block budget %d bytes\n",
 			vblSync ? "yes" : "no", vblMisses, repeats, runBudget, codeBudget);
+	for (int ti = 0; ti < nTargets; ti++)
+	{
+		if (targets[ti].faulted)
+		{
+			out("BUS ERROR: %s at $%08lX, no longer measured\n", targets[ti].name,
+					(unsigned long)targets[ti].addr);
+		}
+	}
 	out("Timer overhead t0 = %u ticks, run time %lu s\n", t0, (endTicks - startTicks) / 60);
 }
 
@@ -1543,6 +1701,10 @@ static void PrintTables(void)
 		if (t->addr2)
 		{
 			out("  in turn with $%08lX\n", (unsigned long)t->addr2);
+		}
+		if (t->dest)
+		{
+			out("  written to $%08lX\n", (unsigned long)t->dest);
 		}
 		out("   k   gap_ns   raw_ns   med_ns  over_ns over_clk   ram_ns     NxL spr\n");
 		for (int ki = 0; ki < nK; ki++)

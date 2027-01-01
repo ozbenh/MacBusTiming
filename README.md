@@ -6,7 +6,7 @@ the VIAs, the SCC (serial), the IWM or SWIM (floppy), the SCSI chip and
 the Apple Sound Chip. It compares them with reads and writes of RAM, ROM
 and the screen (video RAM), in bytes and in longs, and also measures
 instruction fetches with the instruction cache off, data cache line
-fills (68030 and 68040), reads that alternate between two places in the
+fills (68030 and 68040), writes of whole lines (68040), reads that alternate between two places in the
 RAM or in the screen, and how much the RAM refresh slows reads.
 
 On the Macintosh Plus, SE and Classic it then runs the sections of
@@ -34,8 +34,11 @@ the screen) already holds.
 1. Restart the Mac, and don't start any other application.
 2. Turn **virtual memory off** (Memory control panel), then restart. With
    virtual memory on, BusTiming stops with a message.
-3. Leave the floppy drive empty.
-4. Run BusTiming, from one of:
+3. Turn **32-bit addressing on** if the Memory control panel has it, then
+   restart. With 24-bit addressing, a few Macs (the Quadra 700 is one) have
+   no way to reach the screen's memory, and BusTiming skips it.
+4. Leave the floppy drive empty.
+5. Run BusTiming, from one of:
    - `BusTiming.dsk`: 800K disk image;
    - `BusTiming-1.4MB.img`: 1.44 MB (MFM, HFS) disk image, for Macs with a
      SuperDrive whose drive no longer reads 800K disks;
@@ -43,14 +46,18 @@ the screen) already holds.
 
    Copy the application to the hard disk first if you like: it writes its
    results next to itself, so a write-protected floppy won't do.
-5. **Don't touch the mouse or the keyboard** until it says it is done. It
+6. **Don't touch the mouse or the keyboard** until it says it is done. It
    takes under a minute, and about two and a half minutes on a Plus, SE
    or Classic. It first waits 5 seconds to measure the VIA
    clock against the clock of the Mac.
-6. When it says "Saved", press Return to quit.
+7. When it says "Saved", press Return to quit.
 
 The mouse pointer may stutter while it runs: the program masks interrupts
 for a few milliseconds at a time.
+
+If a register doesn't answer (a bus error), BusTiming notes it in the
+results, stops measuring that one and goes on with the others. Even so,
+run it from a disk you have a copy of.
 
 It needs Gestalt (System 6.0.4 or later) and is meant for any 68000 to
 68040 Mac; so far it has only run on emulators, under System 7.1 and
@@ -66,7 +73,10 @@ given model.
   accelerator card, cache card (IIci, IIsi, SE/30 PDS), CPU or clock
   upgrades, the amount and kind of RAM.
 - The settings of the Cache Switch or Memory control panels (68030/68040
-  caches, 24/32-bit addressing).
+  caches).
+- The monitor. On the IIci and IIsi the built-in video slows the RAM, more
+  so with more colours: runs in black and white, 16 and 256 colours are
+  useful there.
 
 ## Building
 

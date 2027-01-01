@@ -116,6 +116,12 @@ bytes), so the loops differ only by the bus cycle.
   cost of the line fill. The longer instruction and the `lea` make these
   two a little slower than a plain RAM read even without a cache. The MMU
   table walks of new pages are in there too, once per page.
+- **Line write** (68040, v7.8) is `move16 (a0),xxx.l` with the data cache on
+  and the source line in it: a MOVE16 reads a cached line from the cache,
+  allocates none, and always writes to memory (MC68040UM 4.3.3), so the only
+  bus cycle is the write of a line, the same for every instruction. That is
+  how copyback RAM is written. The instruction has clocks of its own, which
+  may overlap the write, so the time is a ceiling for the bus cycle.
 
 ### RAM rows and banks (v4)
 
@@ -269,6 +275,17 @@ VIA2 and an ASC, the Portable and the PowerBook 100 an ASC.
 IOPs, and SCSI is not tried for now. The Duos have no internal floppy and
 are not probed for one.
 
+**Bus errors** (v7.8): every window, and the reads that look for the chips,
+run with the bus error vector taken over (`bt_guard()`). A bus error ends
+the window; the caches, the vector and the timer are put back, the results
+say which access it was, and it isn't tried again.
+
+**24-bit addressing** (v7.8): the high byte of an address is ignored there,
+and the RAM is below $800000. The $F9001000 of the Quadra 700's screen is
+then RAM ($1000, as PTEST shows in Snow), so the screen rows are skipped
+when the screen's address comes out below $800000. Earlier versions measured
+RAM under the screen's name.
+
 ### IWM and SWIM
 
 In IWM mode every access sets or clears a state line chosen by the
@@ -285,9 +302,13 @@ advances). BusTiming only uses accesses that are harmless in both modes:
 
 In IWM mode this reads the status register (Q6 high, Q7 low) and leaves
 Q6 and Q7 low, the idle state. The probe at the start reads the same
-sequence once: the ISM mode register has bit 6 set and reads the same
-twice; the IWM status register has bit 6 clear and reads the same at
-$1A00 and $1C00. Anything else: not measured ("unknown"). If the drive is
+sequence once, with $1C00 three times after $1A00: the ISM mode register
+has bit 6 set and always reads the same; the IWM status register has bit 6
+clear and its last two reads are the same. Anything else: not measured
+("unknown"). Until v7.7 the reads at $1A00 and $1C00 had to match, as they
+do on emulators. On every real chip in IWM mode measured, the read that
+sets Q6 doesn't give the status yet (FF FF 97 on the IIci and the Quadra
+700), so the IWM was never measured there. If the drive is
 enabled (IWM status bit 5) or the ISM motor, action or write bits are set,
 it waits up to 10 s for the floppy driver to turn the motor off, then
 gives up ("busy"). The target is named "IWM status read" or "ISM mode
