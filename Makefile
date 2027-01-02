@@ -7,7 +7,7 @@ LDFLAGS=-lRetroConsole
 RINCLUDES=$(RETRO68)/m68k-apple-macos/RIncludes
 REZFLAGS=-I$(RINCLUDES)
 
-all: BusTiming.bin LC475Check.bin IWMCheck.bin IWMCheck2.bin IWMCheck3.bin MOOFWrite.bin BusTiming-1.4MB.img
+all: BusTiming.bin LC475Check.bin IWMCheck.bin IWMCheck2.bin IWMCheck3.bin MOOFWrite.bin IWMEdge.bin BusTiming-1.4MB.img
 
 BusTiming.bin: BusTiming.code.bin
 	$(REZ) $(REZFLAGS) \
@@ -119,6 +119,23 @@ moofwrite.o: moofwrite.c
 mw_call.o: mw_call.s
 	$(CC) -c $< -o $@
 
+IWMEdge.bin: IWMEdge.code.bin iwmedge.r
+	$(REZ) $(REZFLAGS) \
+		--copy "IWMEdge.code.bin" \
+		iwmedge.r "$(RINCLUDES)/Retro68APPL.r" \
+		-t "APPL" -c "????" \
+		-o IWMEdge.bin --cc "._IWMEdge.ad" --cc IWMEdge.dsk
+	python3 macbin2.py IWMEdge.bin
+
+IWMEdge.code.bin: iwmedge.o ie_call.o
+	$(RETRO68)/bin/m68k-apple-macos-g++ $^ -o $@
+
+iwmedge.o: iwmedge.c
+	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -c $< -o $@
+
+ie_call.o: ie_call.s
+	$(CC) -c $< -o $@
+
 .PHONY: clean
 clean:
-	rm -f IWMCheck.bin IWMCheck.code.bin IWMCheck.code.bin.gdb IWMCheck.ad ._IWMCheck.ad IWMCheck.dsk IWMCheck2.bin IWMCheck2.code.bin IWMCheck2.code.bin.gdb IWMCheck2.ad ._IWMCheck2.ad IWMCheck2.dsk IWMCheck3.bin IWMCheck3.code.bin IWMCheck3.code.bin.gdb IWMCheck3.ad ._IWMCheck3.ad IWMCheck3.dsk MOOFWrite.bin MOOFWrite.code.bin MOOFWrite.code.bin.gdb MOOFWrite.ad ._MOOFWrite.ad MOOFWrite.dsk LC475Check.bin LC475Check.code.bin LC475Check.code.bin.gdb LC475Check.ad ._LC475Check.ad LC475Check.dsk BusTiming-1.4MB.img BusTiming.bin BusTiming.code.bin BusTiming.code.bin.gdb *.o BusTiming.ad ._BusTiming.ad BusTiming.dsk
+	rm -f IWMCheck.bin IWMCheck.code.bin IWMCheck.code.bin.gdb IWMCheck.ad ._IWMCheck.ad IWMCheck.dsk IWMCheck2.bin IWMCheck2.code.bin IWMCheck2.code.bin.gdb IWMCheck2.ad ._IWMCheck2.ad IWMCheck2.dsk IWMCheck3.bin IWMCheck3.code.bin IWMCheck3.code.bin.gdb IWMCheck3.ad ._IWMCheck3.ad IWMCheck3.dsk MOOFWrite.bin MOOFWrite.code.bin MOOFWrite.code.bin.gdb MOOFWrite.ad ._MOOFWrite.ad MOOFWrite.dsk IWMEdge.bin IWMEdge.code.bin IWMEdge.code.bin.gdb IWMEdge.ad ._IWMEdge.ad IWMEdge.dsk LC475Check.bin LC475Check.code.bin LC475Check.code.bin.gdb LC475Check.ad ._LC475Check.ad LC475Check.dsk BusTiming-1.4MB.img BusTiming.bin BusTiming.code.bin BusTiming.code.bin.gdb *.o BusTiming.ad ._BusTiming.ad BusTiming.dsk

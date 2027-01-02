@@ -310,3 +310,60 @@ drive of the SE and SE FDHD and the external drive of the Plus and Classic, and 
 reads back bit for bit, and outside sync every track has the image's bits. MacRacquetball, The Surgeon
 and The Ancient Art of War written there boot from the SE's internal drive and pass their checks. A
 one-sided Scratch image doesn't do in Snow: writing side 1 lands on its only side.
+
+## IWMEdge
+
+`IWMEdge.bin`, for the Plus, SE and Classic: measures how the IWM and the drive read a flux interval
+that falls at the edge of one of the IWM's read windows. **It damages the disk**: it writes test
+tracks over tracks 2 to 7 and 40 to 45 of side 0 of a scratch floppy, which must then be erased before
+it can be used again. It asks before writing.
+
+The IWM specification (rev 19, p. 2-4) gives the read windows: with the 8 MHz clock descriptor, an
+interval of 8-23 clocks (CLK) reads as "1", 24-39 as "01", 40-55 as "001"; with the 7 MHz descriptor
+7-20, 21-34 and 35-48. It writes cells of 16 clocks with the 8 MHz descriptor and 14 with the 7 MHz
+one. CLK is FCLK in fast mode and FCLK / 2 in slow mode: the Plus clocks FCLK at 7.8336 MHz and runs
+the IWM in fast mode ($1F), the SE and Classic clock it at 15.6672 MHz and run it in slow mode ($17),
+so CLK is 7.8336 MHz on all of them. IWMEdge uses the speed bit of the Mac's mode and only
+changes the descriptor: $1F and $0F on the Plus, $17 and $07 on the SE. So a track written with one
+descriptor and read with the other has its intervals at known distances from the window edges.
+IWMEdge writes a track with one, then reads it back over 12 turns with the other:
+
+| Case | Written | Read | Test interval | Where it falls |
+|---|---|---|---|---|
+| C8 | 8 MHz | 8 MHz | 48 clocks | the middle of "001" (control) |
+| C7 | 7 MHz | 7 MHz | 42 clocks | the middle of "001" (control) |
+| P4 | 7 MHz | 8 MHz | 28 clocks | 4 above the first count of "01" |
+| P2 | 7 MHz | 8 MHz | 42 clocks | 2 above the first count of "001" |
+| E2 | 8 MHz | 7 MHz | 32 clocks | 2 below the last count of "01" |
+| E0 | 8 MHz | 7 MHz | 48 clocks | the last count of "001" |
+
+Each case runs on one track of zone 0 (2 to 7) and one of zone 2 (40 to 45). Every interval on the
+disk stays between 14 and 48 clocks (1.8 to 6.1 us), about what the 800K drive is made for (ERS
+669-0452-A, 2.3.2: 1.89 to 6.36 us), so the other speed mode, which would halve or double them, isn't
+used.
+
+A track holds blocks of 16 tests. A block starts with sync groups and a mark (D5 AA B5 and the block
+number); each test is 4 sync groups, a D5, the test's index twice, then the test nibble: a 1, the test
+interval, then 1s (BF or 9F). The first 8 bits of the test nibble tell what the test interval read as
+(FF: one cell shorter, 8F: one longer). The sync groups after it put the IWM back in step whatever it
+read. The nibbles of the marks have no two zeros in a row, so none of their intervals is the one P2
+and E0 test.
+
+The IWM's mode register can only be written with the drive disabled (IWM spec p. 5), and a disabled
+drive stops its motor (ERS 3.2.4.3), so the motor starts again after each mode change, and the turn is
+timed by /TACH until it is steady, before the write and before the read. The drive is run as MOOFWrite
+runs it: the disk put in is never mounted, the Disk Driver's VBL task is held off, interrupts are
+masked, VIA timer 2 is borrowed and bus errors are caught. The IWM goes back to the mode it was found
+in after each track.
+
+Each run writes "IWMEdge Log N" next to it. For each track: the turn at the write and at the read
+(the difference in parts per million: an interval reads that much longer or shorter), the cells and
+blocks written, the block marks and tests found, how many reads of the tests came as each number of
+cells, and how many tests read as written every time, never, or both ways, with the share. It also
+writes "IWMEdge Nibbles N", the first 3 turns of nibbles read on each track, which
+`iwmedge_nibbles.py` shows block by block and turn by turn. It takes about 2 minutes.
+
+In Snow, a track keeps its length in bits whatever the write mode's cell, so a 7 MHz write, with 14 %
+more cells in a turn, runs over the first blocks (9 of 67 in zone 0), and Snow's /TACH, 1.5 % off its
+turn in zone 0, makes an 8 MHz write lose one. Snow reads a written track bit for bit, in any mode,
+so every test reads as written there.
