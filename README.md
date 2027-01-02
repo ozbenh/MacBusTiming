@@ -285,9 +285,12 @@ Safety: it never writes a mounted disk; it asks first, naming the drive and the 
 the default button (Cancel ejects the disk). Before each track it checks the drive's sense registers:
 drive connected, disk in, double-sided drive, not write-protected. It never writes the IWM mode
 register: it reads the mode in the status register and stops unless it is asynchronous with a drive
-enabled. Bus errors are caught; after each track it puts back VIA PA4 (SE drive select) and PA5 (SEL),
-the IWM's read state and VIA timer 2. At the end it steps the head back to track 0, turns the motor
-off, disables the drive and ejects the disk.
+enabled. Bus errors are caught; after each track it puts back the IWM's read state and VIA timer 2.
+It keeps the drive selected between tracks: on an SE with both internal drives, VIA PA4 put back to
+the drive the Disk Driver last polled would disable the one being written, with the IWM still
+enabled, which stops its motor (ERS 669-0452-A, 3.2.4.3). At the end it steps the head back to track
+0, turns the motor off, disables the drive, puts back PA4 (SE drive select) and PA5 (SEL), and ejects
+the disk.
 
 Each run writes "MOOFWrite Log N" next to it, one line per track: the bits in the image, the turn in
 VIA clocks and cells (and by /TACH), where the write starts and the length of that sync area, the sync

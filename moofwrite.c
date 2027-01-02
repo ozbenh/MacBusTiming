@@ -51,7 +51,7 @@
 #include <TextUtils.h>
 #include <Windows.h>
 
-#define kVersion "7"
+#define kVersion "8"
 
 enum
 {
@@ -372,6 +372,7 @@ static long		TrackWork(void);
 static long		ParkHead(void);
 static long		StopDrive(void);
 static void		LeaveDrive(void);
+static void		RestoreVia(void);
 static void		VerifyTrack(void);
 static void		CountTurnNibbles(void);
 static void		AddDriveNotes(void);
@@ -2183,7 +2184,6 @@ static Boolean StartDrive(void)
 {
 	unsigned char	status;
 
-	gSavedBufA = gVia[kViaBufA];
 	(void)gIwm[kQ7L];
 	(void)gIwm[kQ6L];
 	(void)gIwm[kPh3L];
@@ -2808,12 +2808,19 @@ static long StopDrive(void)
 	return 0;
 }
 
-// The IWM back in the read state, VIA PA4 and PA5 as they were
+// The IWM back in the read state, between tracks. The drive stays selected:
+// on the SE, PA4 back to the other drive with the IWM still enabled would
+// disable this one, which stops its motor (ERS 669-0452-A, 3.2.4.3).
 static void LeaveDrive(void)
 {
 	(void)gIwm[kQ7L];
 	(void)gIwm[kQ6L];
 	(void)gIwm[kPh3L];
+}
+
+// VIA PA4 and PA5 as they were before the first track, with the motor off
+static void RestoreVia(void)
+{
 	gVia[kViaBufA] = (gVia[kViaBufA] & ~(kViaHeadSel | kViaDriveSel))
 		| (gSavedBufA & (kViaHeadSel | kViaDriveSel));
 }
@@ -3251,6 +3258,7 @@ static short WriteAll(void)
 	short			erased = 0;
 
 	gCalibrated = false;
+	gSavedBufA = gVia[kViaBufA];
 	for (t = 0; t < kTracks * 2 && ok; t++)
 	{
 		short	tries;
@@ -3335,6 +3343,7 @@ static short WriteAll(void)
 	(void)CallGuarded(ParkHead);
 	(void)CallGuarded(StopDrive);
 	LeaveDrive();
+	RestoreVia();
 	ReturnTimer();
 	(void)SetSR(sr);
 	HoldSonyTask(false);
