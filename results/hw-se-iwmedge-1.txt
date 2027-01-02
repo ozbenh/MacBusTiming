@@ -1,0 +1,106 @@
+IWMEdge v1
+Gestalt machine 5, processor 1
+ROM checksum B2E362A8, version 0276
+IWM mode found $17, used $17
+Drive 2, the Disk Driver's drive information 0803
+A disk is in the upper internal drive
+The Disk Driver's VBL task is held off while testing.
+Testing: about 2 minutes. Don't touch the mouse or keyboard.
+
+Track 2, C8: written 8 MHz ($17), read 8 MHz ($17)
+  test 48 CLKs, the middle of 001 (40-55)
+  turn: 119668 VIA clocks at the write, 119646 at the read (-183 ppm), 119630 after it; 9 turns timed to settle, 2 motor starts
+  written: 74904 cells (9363 of 9363 bytes), 58 blocks of 16 tests, 8292 nibbles a turn; read: 100540 nibbles
+  found: 151 block marks, 15 of the 58 blocks, 1416 tests
+  reads: 1 26, 01 134, 001 1232 (as written), 0001 0, 00001 0, other 24
+  tests read as written: always 133, never 19, both ways 29
+  tests by the share of reads as written: 0: 19, under 1/4: 3, 1/4 to 3/4: 19, over 3/4: 7, all: 133
+Track 3, C7: written 7 MHz ($07), read 7 MHz ($07)
+  test 42 CLKs, the middle of 001 (35-48)
+  turn: 119694 VIA clocks at the write, 119585 at the read (-910 ppm), 119610 after it; 16 turns timed to settle, 2 motor starts
+  written: 85600 cells (10700 of 10700 bytes), 67 blocks of 16 tests, 9488 nibbles a turn; read: 115042 nibbles
+  found: 327 block marks, 31 of the 67 blocks, 4066 tests
+  reads: 1 0, 01 135, 001 3867 (as written), 0001 0, 00001 0, other 64
+  tests read as written: always 381, never 21, both ways 28
+  tests by the share of reads as written: 0: 21, under 1/4: 4, 1/4 to 3/4: 20, over 3/4: 4, all: 381
+Track 4, P4: written 7 MHz ($07), read 8 MHz ($17)
+  test 28 CLKs, 4 above the first count of 01 (24-39)
+  turn: 119610 VIA clocks at the write, 119507 at the read (-861 ppm), 119598 after it; 18 turns timed to settle, 2 motor starts
+  written: 85544 cells (10693 of 10693 bytes), 67 blocks of 16 tests, 9482 nibbles a turn; read: 114969 nibbles
+  found: 720 block marks, 61 of the 67 blocks, 10996 tests
+  reads: 1 45, 01 10946 (as written), 001 0, 0001 0, 00001 0, other 5
+  tests read as written: always 950, never 2, both ways 13
+  tests by the share of reads as written: 0: 2, under 1/4: 1, 1/4 to 3/4: 4, over 3/4: 8, all: 950
+Track 5, P2: written 7 MHz ($07), read 8 MHz ($17)
+  test 42 CLKs, 2 above the first count of 001 (40-55)
+  turn: 119672 VIA clocks at the write, 119588 at the read (-701 ppm), 119588 after it; 16 turns timed to settle, 2 motor starts
+  written: 85584 cells (10698 of 10698 bytes), 67 blocks of 16 tests, 9486 nibbles a turn; read: 115017 nibbles
+  found: 813 block marks, 67 of the 67 blocks, 13002 tests
+  reads: 1 0, 01 45, 001 12957 (as written), 0001 0, 00001 0, other 0
+  tests read as written: always 1050, never 0, both ways 22
+  tests by the share of reads as written: 0: 0, under 1/4: 0, 1/4 to 3/4: 4, over 3/4: 18, all: 1050
+Track 6, E2: written 8 MHz ($17), read 7 MHz ($07)
+  test 32 CLKs, 2 below the last count of 01 (21-34)
+  turn: 119590 VIA clocks at the write, 119469 at the read (-1011 ppm), 119451 after it; 15 turns timed to settle, 2 motor starts
+  written: 74856 cells (9357 of 9357 bytes), 58 blocks of 16 tests, 8287 nibbles a turn; read: 100479 nibbles
+  found: 383 block marks, 36 of the 58 blocks, 5455 tests
+  reads: 1 0, 01 5453 (as written), 001 1, 0001 0, 00001 0, other 1
+  tests read as written: always 533, never 0, both ways 2
+  tests by the share of reads as written: 0: 0, under 1/4: 0, 1/4 to 3/4: 1, over 3/4: 1, all: 533
+Track 7, E0: written 8 MHz ($17), read 7 MHz ($07)
+  test 48 CLKs, the last count of 001 (35-48)
+  turn: 119623 VIA clocks at the write, 119469 at the read (-1287 ppm), 119516 after it; 13 turns timed to settle, 2 motor starts
+  written: 74872 cells (9359 of 9359 bytes), 58 blocks of 16 tests, 8289 nibbles a turn; read: 100504 nibbles
+  found: 389 block marks, 38 of the 58 blocks, 5261 tests
+  reads: 1 1, 01 0, 001 5231 (as written), 0001 16, 00001 0, other 13
+  tests read as written: always 524, never 2, both ways 18
+  tests by the share of reads as written: 0: 2, under 1/4: 0, 1/4 to 3/4: 4, over 3/4: 14, all: 524
+Track 40, C8: written 8 MHz ($17), read 8 MHz ($17)
+  test 48 CLKs, the middle of 001 (40-55)
+  turn: 99942 VIA clocks at the write, 99850 at the read (-920 ppm), 99893 after it; 6 turns timed to settle, 2 motor starts
+  written: 62576 cells (7822 of 7822 bytes), 49 blocks of 16 tests, 6933 nibbles a turn; read: 84062 nibbles
+  found: 595 block marks, 49 of the 49 blocks, 9507 tests
+  reads: 1 0, 01 0, 001 9507 (as written), 0001 0, 00001 0, other 0
+  tests read as written: always 784, never 0, both ways 0
+  tests by the share of reads as written: 0: 0, under 1/4: 0, 1/4 to 3/4: 0, over 3/4: 0, all: 784
+Track 41, C7: written 7 MHz ($07), read 7 MHz ($07)
+  test 42 CLKs, the middle of 001 (35-48)
+  turn: 100005 VIA clocks at the write, 99848 at the read (-1569 ppm), 99842 after it; 15 turns timed to settle, 2 motor starts
+  written: 71544 cells (8943 of 8943 bytes), 56 blocks of 16 tests, 7928 nibbles a turn; read: 96127 nibbles
+  found: 679 block marks, 56 of the 56 blocks, 10864 tests
+  reads: 1 0, 01 0, 001 10864 (as written), 0001 0, 00001 0, other 0
+  tests read as written: always 896, never 0, both ways 0
+  tests by the share of reads as written: 0: 0, under 1/4: 0, 1/4 to 3/4: 0, over 3/4: 0, all: 896
+Track 42, P4: written 7 MHz ($07), read 8 MHz ($17)
+  test 28 CLKs, 4 above the first count of 01 (24-39)
+  turn: 100008 VIA clocks at the write, 99815 at the read (-1929 ppm), 99925 after it; 15 turns timed to settle, 2 motor starts
+  written: 71544 cells (8943 of 8943 bytes), 56 blocks of 16 tests, 7928 nibbles a turn; read: 96127 nibbles
+  found: 680 block marks, 56 of the 56 blocks, 10868 tests
+  reads: 1 0, 01 10868 (as written), 001 0, 0001 0, 00001 0, other 0
+  tests read as written: always 896, never 0, both ways 0
+  tests by the share of reads as written: 0: 0, under 1/4: 0, 1/4 to 3/4: 0, over 3/4: 0, all: 896
+Track 43, P2: written 7 MHz ($07), read 8 MHz ($17)
+  test 42 CLKs, 2 above the first count of 001 (40-55)
+  turn: 100005 VIA clocks at the write, 99859 at the read (-1459 ppm), 99933 after it; 13 turns timed to settle, 2 motor starts
+  written: 71544 cells (8943 of 8943 bytes), 56 blocks of 16 tests, 7928 nibbles a turn; read: 96127 nibbles
+  found: 680 block marks, 56 of the 56 blocks, 10872 tests
+  reads: 1 0, 01 84, 001 10788 (as written), 0001 0, 00001 0, other 0
+  tests read as written: always 850, never 0, both ways 46
+  tests by the share of reads as written: 0: 0, under 1/4: 0, 1/4 to 3/4: 5, over 3/4: 41, all: 850
+Track 44, E2: written 8 MHz ($17), read 7 MHz ($07)
+  test 32 CLKs, 2 below the last count of 01 (21-34)
+  turn: 99906 VIA clocks at the write, 99848 at the read (-580 ppm), 99887 after it; 20 turns timed to settle, 2 motor starts
+  written: 62552 cells (7819 of 7819 bytes), 48 blocks of 16 tests, 6917 nibbles a turn; read: 83868 nibbles
+  found: 582 block marks, 48 of the 48 blocks, 9301 tests
+  reads: 1 0, 01 9301 (as written), 001 0, 0001 0, 00001 0, other 0
+  tests read as written: always 768, never 0, both ways 0
+  tests by the share of reads as written: 0: 0, under 1/4: 0, 1/4 to 3/4: 0, over 3/4: 0, all: 768
+Track 45, E0: written 8 MHz ($17), read 7 MHz ($07)
+  test 48 CLKs, the last count of 001 (35-48)
+  turn: 100136 VIA clocks at the write, 99839 at the read (-2965 ppm), 99865 after it; 11 turns timed to settle, 2 motor starts
+  written: 62696 cells (7837 of 7837 bytes), 49 blocks of 16 tests, 6945 nibbles a turn; read: 84208 nibbles
+  found: 595 block marks, 49 of the 49 blocks, 9517 tests
+  reads: 1 0, 01 0, 001 9497 (as written), 0001 20, 00001 0, other 0
+  tests read as written: always 768, never 0, both ways 16
+  tests by the share of reads as written: 0: 0, under 1/4: 0, 1/4 to 3/4: 0, over 3/4: 16, all: 768
+All tracks tested, in 133 s. Ejecting the disk: erase it before using it again.
