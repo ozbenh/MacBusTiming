@@ -51,7 +51,7 @@
 #include <TextUtils.h>
 #include <Windows.h>
 
-#define kVersion "6"
+#define kVersion "7"
 
 enum
 {
@@ -252,6 +252,7 @@ typedef struct TrackReport
 	long	settleVia;
 	long	unsteady;
 	Boolean	retimed;
+	Boolean	tachOnly;
 	long	afterVia;
 	Boolean	moved;
 	short	gapDiffer;
@@ -2620,10 +2621,16 @@ static long TrackWork(void)
 		}
 		SelectRegister(kRegReadHead0);
 		WaitClocks(kViaMs);
-		if (check > 0 ? !MeasureTurn() : !TurnFromTach())
+		// Address fields that don't read twice in a turn, as on a worn disk,
+		// or one whose media the drive doesn't write well: /TACH alone
+		if (!(check > 0 && MeasureTurn()))
 		{
-			gReport.result = kNoTurn;
-			return 0;
+			gReport.tachOnly = check > 0;
+			if (!TurnFromTach())
+			{
+				gReport.result = kNoTurn;
+				return 0;
+			}
 		}
 		gTurnVia = gReport.turnVia;
 		gTachVia = gReport.tachVia;
@@ -2969,6 +2976,10 @@ static void AddDriveNotes(void)
 	if (r->retimed)
 	{
 		AddText("; side 1 timed again");
+	}
+	if (r->tachOnly)
+	{
+		AddText("; the track's address fields didn't time the turn: by /TACH");
 	}
 	if (r->readyVia > 2 * kViaMs)
 	{

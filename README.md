@@ -220,7 +220,8 @@ recalibrates to track 0 the first time (step out until /TK0) and steps in one tr
 an address field, if the track has one, to check the track, and times a turn with VIA timer 2: from
 /TACH, 60 pulses a turn (ERS 669-0452-A, 3.2.4.11), and, on a track with address fields, from two
 passes of one, which is then the turn used (side 1 uses side 0's turn, unless the motor started again
-in between). After turning the motor on, it waits 50 ms before it looks at /READY, which may still be
+in between). When the address fields don't read twice in a turn, as on a worn disk or a 1.4 MB one,
+which an 800K drive writes too weakly, the /TACH turn is used and the log says so. After turning the motor on, it waits 50 ms before it looks at /READY, which may still be
 low that long after the motor last went off, then up to 2 s for /READY (600 ms at most, ERS 3.4.4),
 and tries twice; it waits for /READY again just before the write. After a motor start, and on the
 first track of each zone, where the drive changes its speed, it also times turns by /TACH until three
