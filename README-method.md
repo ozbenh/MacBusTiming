@@ -122,6 +122,11 @@ bytes), so the loops differ only by the bus cycle.
   bus cycle is the write of a line, the same for every instruction. That is
   how copyback RAM is written. The instruction has clocks of its own, which
   may overlap the write, so the time is a ceiling for the bus cycle.
+- **Screen line write** (68040, v7.9) is the same MOVE16 to the first whole
+  line of the screen, which it writes back as it was. The screen takes another
+  time than the RAM for the same instruction. With fillers, the two rows show
+  which part of the time is the instruction's own, and which part is the CPU
+  waiting for its line to go out on the bus.
 
 ### RAM rows and banks (v4)
 

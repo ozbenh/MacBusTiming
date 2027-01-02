@@ -28,7 +28,7 @@
 void out(const char *format, ...);
 void SETimingSections(void);
 
-#define VERSION "7.8"
+#define VERSION "7.9"
 
 /* Low memory globals */
 #define LM_MEMTOP		0x108
@@ -589,7 +589,7 @@ static void Generate(uint16_t op, int16_t step, int n, int k, bool pair, volatil
  * Targets
  */
 enum { KIND_REG, KIND_READ, KIND_WRITE };
-enum { PRE_NONE, PRE_IWM, PRE_WSRC };
+enum { PRE_NONE, PRE_IWM, PRE_WSRC, PRE_LINE };
 /*
  * MODE_ICACHE_OFF: the instruction cache is off during the run.
  * MODE_DCACHE: the data cache is on and empty at the start of the run; the
@@ -600,7 +600,7 @@ enum { PRE_NONE, PRE_IWM, PRE_WSRC };
  */
 enum { MODE_PLAIN, MODE_ICACHE_OFF, MODE_DCACHE, MODE_LINE_WRITE };
 
-#define MAX_TARGETS		40
+#define MAX_TARGETS		44
 #define MAX_K			40
 
 static const int16_t kList[MAX_K] =
@@ -690,6 +690,13 @@ static void TargetPre(struct target *t, struct bt_args *a)
 		/* IWM: Q7L then Q6H selects the status register. ISM: reads the mode and setup registers. */
 		(void)iwm[0x1C00];
 		(void)iwm[0x1A00];
+		break;
+	case PRE_LINE:
+		/* The line to write, with the data cache still off: writes back what is there */
+		for (int i = 0; i < 16; i += 4)
+		{
+			*(volatile uint32_t *)(t->addr + i) = *(volatile uint32_t *)(t->dest + i);
+		}
 		break;
 	case PRE_WSRC:
 		a->wval = t->size == 4 ? *(volatile uint32_t *)t->wsrc : *t->wsrc;
@@ -785,10 +792,10 @@ static uint16_t RunTarget(const struct target *t, struct bt_args *a)
 	{
 		/*
 		 * The write leaves no table search for the move16, which could corrupt
-		 * the line it writes (MC68040UM 3.2.1). The read caches the source.
+		 * the line it writes (MC68040UM 3.2.1). The read caches the source. The
+		 * value is the one the move16 writes: on the screen, what it shows.
 		 */
-		*(volatile uint32_t *)t->dest = 0;
-		(void)*(volatile uint32_t *)t->addr;
+		*(volatile uint32_t *)t->dest = *(volatile uint32_t *)t->addr;
 	}
 	return Run(a);
 }
@@ -1432,6 +1439,14 @@ static void BuildTargets(void)
 		t->size = 16;
 		t->mode = MODE_LINE_WRITE;
 		t->dest = dcBuf + 256;
+		if (screen && !screenIsRam)
+		{
+			/* The first whole line of the screen */
+			t = AddTarget("Screen line write", dcBuf + 512, KIND_WRITE, PRE_LINE, NULL, 0);
+			t->size = 16;
+			t->mode = MODE_LINE_WRITE;
+			t->dest = (volatile uint8_t *)(((uint32_t)screen + 15) & ~15UL);
+		}
 	}
 	AddTarget("VIA1 DDRB read", via + VIA_DDRB, KIND_READ, PRE_NONE, NULL, 0);
 	AddTarget("VIA1 IER read", via + VIA_IER, KIND_READ, PRE_NONE, NULL, 0);
