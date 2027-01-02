@@ -51,7 +51,7 @@
 #include <TextUtils.h>
 #include <Windows.h>
 
-#define kVersion "8"
+#define kVersion "9"
 
 enum
 {
@@ -337,10 +337,11 @@ static void		StretchTrack(BitWriter *w, long zeros);
 static Boolean	BuildStream(void);
 static Boolean	FindDrive(void);
 static short	DiskInPlace(short drive);
-static Boolean	WaitForDisk(void);
+static Boolean	WaitForDisk(short disk);
 static Boolean	IsMounted(short drive);
 static void		EjectMounted(void);
 static Boolean	Confirm(void);
+static void		WriteDisk(void);
 static void		EjectDisk(short drive);
 static unsigned short	ReadTimer2(void);
 static unsigned long	Elapse(unsigned long expected);
@@ -1840,8 +1841,9 @@ static short DiskInPlace(short drive)
 // drive. A disk put in while MOOFWrite runs isn't mounted: the system mounts a
 // disk when GetNextEvent returns its disk-inserted event (Inside Macintosh
 // II-86), and neither MOOFWrite nor ModalDialog (I-416) asks for one; its
-// event is thrown away. A key or a click gives up.
-static Boolean WaitForDisk(void)
+// event is thrown away. A key or a click gives up. disk counts the disks
+// written from 1, as the same image can be written to one after the other.
+static Boolean WaitForDisk(short disk)
 {
 	short			drives[kMaxDrives];
 	short			count = 0;
@@ -1863,8 +1865,16 @@ static Boolean WaitForDisk(void)
 		return false;
 	}
 	EjectMounted();
-	ScreenText("Put the disk to write in a drive: it won't be mounted, and needn't be\n");
-	ScreenText("formatted. A key or a click quits.\n");
+	if (disk > 1)
+	{
+		ScreenText("\nPut another disk in a drive to write the same image again. A key or a\n");
+		ScreenText("click quits.\n");
+	}
+	else
+	{
+		ScreenText("Put the disk to write in a drive: it won't be mounted, and needn't be\n");
+		ScreenText("formatted. A key or a click quits.\n");
+	}
 	FlushEvents(keyDownMask | autoKeyMask | mDownMask, 0);
 	for (;;)
 	{
@@ -1879,7 +1889,7 @@ static Boolean WaitForDisk(void)
 			}
 			else if (event.what == keyDown || event.what == mouseDown)
 			{
-				Say("Quit: nothing was written.\n");
+				Say(disk > 1 ? "Quit.\n" : "Quit: nothing was written.\n");
 				return false;
 			}
 		}
@@ -3365,15 +3375,63 @@ static short WriteAll(void)
 	return written;
 }
 
+// Writes the image to the disk in gDrive, once the user agrees, and ejects it
+static void WriteDisk(void)
+{
+	unsigned long	start;
+	short			written;
+
+	Say("A disk is in ");
+	SayText(gDriveName);
+	Say(gSides == 2 ? ": both sides are written\n" : ": side 0 is written, side 1 is erased\n");
+	if (!Confirm())
+	{
+		Say("Cancelled: nothing was written. Ejecting the disk.\n");
+		EjectDisk(gDrive);
+		return;
+	}
+	Say(FindSonyTask() ? "The Disk Driver's VBL task is held off while writing.\n"
+		: "The Disk Driver's VBL task wasn't found: it may stop the motor between tracks.\n");
+	Say(gSides == 2 ? "Writing: about 4 minutes. Don't touch the mouse or keyboard.\n"
+		: "Writing: about 3 minutes. Don't touch the mouse or keyboard.\n");
+	SaveText();
+
+	start = Now();
+	written = WriteAll();
+	if (written == kTracks * gSides)
+	{
+		Say("All ");
+		SayDecimal(written);
+		Say(" tracks written");
+	}
+	else if (written == 0)
+	{
+		Say("Nothing was written");
+	}
+	else
+	{
+		Say("Stopped after ");
+		SayDecimal(written);
+		Say(" tracks: the disk is only partly written");
+	}
+	Say(", in ");
+	SayDecimal(Now() - start);
+	Say(" s. Ejecting the disk.\n");
+	EjectDisk(gDrive);
+	if (written == kTracks * gSides)
+	{
+		Say("Lock the disk before you insert it again: it mounts as the image's volume.\n");
+	}
+}
+
 int main(void)
 {
 	long				machine = 0;
 	long				cpu = 0;
 	const unsigned char	*rom = *(const unsigned char **)kLMROMBase;
 	unsigned long		iwm = *(unsigned long *)kLMIWM;
-	unsigned long		start;
 	FInfo				info;
-	short				written;
+	short				disk;
 	short				odd;
 	short				t;
 	short				i;
@@ -3508,50 +3566,20 @@ int main(void)
 	Say(" bits at most\n");
 	SaveText();
 
-	if (!WaitForDisk() || !FindDrive())
+	for (disk = 1; WaitForDisk(disk); disk++)
 	{
-		goto done;
-	}
-	Say("A disk is in ");
-	SayText(gDriveName);
-	Say(gSides == 2 ? ": both sides are written\n" : ": side 0 is written, side 1 is erased\n");
-	if (!Confirm())
-	{
-		Say("Cancelled: nothing was written. Ejecting the disk.\n");
-		EjectDisk(gDrive);
-		goto done;
-	}
-	Say(FindSonyTask() ? "The Disk Driver's VBL task is held off while writing.\n"
-		: "The Disk Driver's VBL task wasn't found: it may stop the motor between tracks.\n");
-	Say(gSides == 2 ? "Writing: about 4 minutes. Don't touch the mouse or keyboard.\n"
-		: "Writing: about 3 minutes. Don't touch the mouse or keyboard.\n");
-	SaveText();
-
-	start = Now();
-	written = WriteAll();
-	if (written == kTracks * gSides)
-	{
-		Say("All ");
-		SayDecimal(written);
-		Say(" tracks written");
-	}
-	else if (written == 0)
-	{
-		Say("Nothing was written");
-	}
-	else
-	{
-		Say("Stopped after ");
-		SayDecimal(written);
-		Say(" tracks: the disk is only partly written");
-	}
-	Say(", in ");
-	SayDecimal(Now() - start);
-	Say(" s. Ejecting the disk.\n");
-	EjectDisk(gDrive);
-	if (written == kTracks * gSides)
-	{
-		Say("Lock the disk before you insert it again: it mounts as the image's volume.\n");
+		if (disk > 1)
+		{
+			Say("\nDisk ");
+			SayDecimal(disk);
+			Say(":\n");
+		}
+		if (!FindDrive())
+		{
+			break;
+		}
+		WriteDisk();
+		SaveText();
 	}
 
 done:

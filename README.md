@@ -290,7 +290,8 @@ It keeps the drive selected between tracks: on an SE with both internal drives, 
 the drive the Disk Driver last polled would disable the one being written, with the IWM still
 enabled, which stops its motor (ERS 669-0452-A, 3.2.4.3). At the end it steps the head back to track
 0, turns the motor off, disables the drive, puts back PA4 (SE drive select) and PA5 (SEL), and ejects
-the disk.
+the disk. Then it waits for another disk, to write the same image again without checking it again,
+until a key or a click; the log goes on with "Disk 2:" and so on.
 
 Each run writes "MOOFWrite Log N" next to it, one line per track: the bits in the image, the turn in
 VIA clocks and cells (and by /TACH), where the write starts and the length of that sync area, the sync
